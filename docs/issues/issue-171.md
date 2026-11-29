@@ -2,18 +2,18 @@
 type: issue
 state: open
 created: 2026-11-09T02:33:23Z
-updated: 2026-11-15T20:10:19Z
+updated: 2026-11-28T13:26:42Z
 author: gerchowl
 author_url: https://github.com/gerchowl
 url: https://github.com/vig-os/stepv/issues/171
-comments: 1
+comments: 2
 labels: feature, priority:low
 assignees: none
 milestone: Coverage: Rust meshing
 projects: none
 parent: none
 children: none
-synced: 2026-11-16T09:18:51.972Z
+synced: 2026-11-29T10:04:30.089Z
 ---
 
 # [Issue 171]: [Swept surfaces in Rust: recognise analytic revolutions/extrusions, then mesh general extrusions, revolutions and offsets](https://github.com/vig-os/stepv/issues/171)
@@ -148,4 +148,12 @@ _Posted on November 15, 2026 at 08:10 PM_
 3. **Recognition uses the context's uncertainty,** the same rule as §2.8's fits, not a fixed 1e-9.
 
 Applies to every slice: step by step, gated against OCCT's output as the golden reference, live and as committed golden files (see #194).
+
+---
+
+# [Comment #2]() by [gerchowl]()
+
+_Posted on November 28, 2026 at 01:26 PM_
+
+Downstream use case from nerdmachines/ee (PCB toolkit): **dielectric slab sides and via barrels** are extrusions of planar loops through the stackup. General extrusion meshing would cover both. They are needed for 3D field extraction (nerdmachines/ee#21). Context: ee spike `docs/spike/ee22-stepv-mesher.md` on branch `spike/22-stepv-mesher`.
 
