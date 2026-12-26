@@ -2,7 +2,7 @@
 type: issue
 state: open
 created: 2026-10-04T11:16:29Z
-updated: 2026-12-20T19:13:33Z
+updated: 2026-12-25T17:03:04Z
 author: renovate[bot]
 author_url: https://github.com/renovate[bot]
 url: https://github.com/vig-os/stepv/issues/2
@@ -13,7 +13,7 @@ milestone: none
 projects: none
 parent: none
 children: none
-synced: 2026-12-21T08:39:49.041Z
+synced: 2026-12-26T08:26:31.055Z
 ---
 
 # [Issue 2]: [Dependency Dashboard](https://github.com/vig-os/stepv/issues/2)
@@ -95,5 +95,9 @@ The following updates have all been created. To force a retry/rebase of any, cli
 ---
 
 - [ ] <!-- manual job -->Check this box to trigger a request for Renovate to run again on this repository
-
+> [!IMPORTANT]
+Mend-hosted Renovate will be moving to a proxy for Maven Central in early 2027.
+>
+>Learn more [about why we're making the change, and the dates we're currently targeting in the announcement thread](https://redirect.github.com/renovatebot/renovate/discussions/48599).
+<hr>
 
