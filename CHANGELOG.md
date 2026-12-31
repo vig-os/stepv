@@ -417,6 +417,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **`serde_json` 1.0.151 -> 1.0.158** ([#218](https://github.com/vig-os/stepv/issues/218)): clears RUSTSEC-2026-0649
+  (`RawValue` from a `Map` skips validation), RUSTSEC-2026-0650 (stack overflow parsing untrusted
+  input into `Value`) and RUSTSEC-2026-0659 (undefined behaviour with `bool` map keys); lockfile
+  only, no `deny.toml` ignore. `cargo deny check advisories` passes again
 - **The kernel CLI sandboxes itself** ([#18](https://github.com/vig-os/stepv/issues/18)): before
   opening the input it can read only the input's directory and write only its mesh, with no
   network and no exec. On Linux this is Landlock + seccomp, on macOS a Seatbelt profile. The
