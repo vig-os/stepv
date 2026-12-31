@@ -145,10 +145,14 @@ fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 }
 
 /// The exact surface, written apart from the mesher: a point's distance
-/// from it and its outward unit normal there.
+/// from it and its outward unit normal there; the bound a triangle on a
+/// boundary chord is held to at deflection d (d itself on a developable
+/// surface); and its largest curvature on a doubly curved one, else 0.
 struct Exact {
     dist: Box<dyn Fn([f64; 3]) -> f64>,
     normal: Box<dyn Fn([f64; 3]) -> [f64; 3]>,
+    chord: Box<dyn Fn(f64) -> f64>,
+    kappa: f64,
 }
 
 /// On the z axis through the origin.
@@ -159,6 +163,8 @@ fn cylinder(r: f64) -> Exact {
             let l = p[0].hypot(p[1]);
             [p[0] / l, p[1] / l, 0.]
         }),
+        chord: Box::new(|d| d),
+        kappa: 0.,
     }
 }
 
@@ -170,6 +176,8 @@ fn cone(t: f64) -> Exact {
             let l = p[0].hypot(p[1]);
             [t.cos() * p[0] / l, t.cos() * p[1] / l, -t.sin()]
         }),
+        chord: Box::new(|d| d),
+        kappa: 0.,
     }
 }
 
@@ -179,7 +187,11 @@ fn cone(t: f64) -> Exact {
 /// and the exact surface's (flipped by `outward`); watertight once equal
 /// 3-D points are identified; every triangle wound about its normals, its
 /// vertices' normals within a, its points (an order-8 barycentric grid)
-/// within d of the surface; the area within `A·(1 − cos a) + d·length`.
+/// within d of the surface, or within the exact surface's chord bound B
+/// when one of its sides is a segment of one of the face's edges; the area
+/// within `A·(1 − cos a) + d·length` on a developable surface and
+/// `A·((1 + κ·B)²/cos a − 1) + d·length` on one of curvature at most κ
+/// (`tests/mesh_faces.rs`'s module docs).
 #[allow(clippy::too_many_arguments)] // the fixture and what it should be
 fn check(
     g: &Graph,
@@ -240,9 +252,36 @@ fn check_within(
             *id.entry(m.point(i).map(f64::to_bits)).or_insert(k)
         })
         .collect();
+    // Every segment of the face's edges' polylines, by identified ends.
+    let (bounds, _, _) = curve::advanced_face(g, node(g, face)).unwrap();
+    let mut chords: HashMap<(usize, usize), ()> = HashMap::new();
+    for &b in &bounds {
+        if curve::vertex_loop(g, b).is_some() {
+            continue;
+        }
+        for oe in curve::face_bound(g, b).unwrap().0 {
+            let pl = p
+                .get(curve::oriented_edge(g, oe).unwrap().0)
+                .unwrap()
+                .unwrap();
+            for k in 1..pl.len() {
+                let key = |q: [f64; 3]| id[&q.map(f64::to_bits)];
+                let (x, y) = (key(pl.point(k - 1)), key(pl.point(k)));
+                chords.insert((x.min(y), x.max(y)), ());
+            }
+        }
+    }
+    let on_chord = |t: &[u32; 3]| {
+        [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])].iter().any(|e| {
+            let (x, y) = (ids[e.0 as usize], ids[e.1 as usize]);
+            chords.contains_key(&(x.min(y), x.max(y)))
+        })
+    };
+    let chord_bound = (exact.chord)(d);
     let mut uses: HashMap<(usize, usize), usize> = HashMap::new();
     let mut total = 0.;
     for t in &m.triangles {
+        let bound = if on_chord(t) { chord_bound } else { d };
         let [pa, pb, pc] = t.map(|i| m.point(i as usize));
         let nt = cross(sub(pb, pa), sub(pc, pa));
         let twice = nt.iter().map(|c| c * c).sum::<f64>().sqrt();
@@ -271,8 +310,8 @@ fn check_within(
                     (f64::from(i) * pa[c] + f64::from(j) * pb[c] + f64::from(k) * pc[c]) / 8.
                 });
                 assert!(
-                    (exact.dist)(q) <= d * (1. + 1e-9),
-                    "triangle {t:?} off the surface by {}",
+                    (exact.dist)(q) <= bound * (1. + 1e-9),
+                    "triangle {t:?} off the surface by {}, bound {bound}",
                     (exact.dist)(q)
                 );
             }
@@ -289,7 +328,6 @@ fn check_within(
     for ep in &m.points {
         count.entry(ep.edge).or_default();
     }
-    let (bounds, _, _) = curve::advanced_face(g, node(g, face)).unwrap();
     for b in bounds {
         if curve::vertex_loop(g, b).is_some() {
             continue;
@@ -330,7 +368,12 @@ fn check_within(
         once.keys().all(|e| uses.contains_key(e)),
         "a boundary segment in no triangle"
     );
-    let bound = area * (1. - a.cos()) + d * length;
+    let rel = if exact.kappa == 0. {
+        1. - a.cos()
+    } else {
+        (1. + exact.kappa * chord_bound).powi(2) / a.cos() - 1.
+    };
+    let bound = area * rel + d * length;
     assert!(
         (total - area).abs() <= bound,
         "area {total}, exact {area}, bound {bound}"
@@ -663,7 +706,7 @@ fn failures_route_with_their_reason() {
         run_with(&f, off, tol(), false).2.unwrap_err(),
         reason("curve:off-surface")
     );
-    // On a plane, a torus (M3b), or a cone of semi-angle 0.
+    // On a plane, a spindle torus, or a cone of semi-angle 0.
     let ax = f.ax([0.; 3], z, x);
     let plane = f.add(&format!("PLANE('',#{ax})"));
     let pf = f.face(&[b0], plane, true);
@@ -671,11 +714,11 @@ fn failures_route_with_their_reason() {
         run_with(&f, pf, tol(), false).2.unwrap_err(),
         reason("surface:not analytic")
     );
-    let torus = f.surface("TOROIDAL_SURFACE", [0.; 3], "3.,1.");
+    let torus = f.surface("TOROIDAL_SURFACE", [0.; 3], "1.,1.5");
     let sf = f.face(&[b0], torus, true);
     assert_eq!(
         run_with(&f, sf, tol(), false).2.unwrap_err(),
-        reason("surface:TOROIDAL_SURFACE")
+        reason("surface:degenerate torus")
     );
     let flat = f.surface("CONICAL_SURFACE", [0.; 3], "1.,0.");
     let cf = f.face(&[b0], flat, true);
@@ -1335,3 +1378,5 @@ fn a_hole_sharing_b_meshes_whatever_the_rounding() {
         );
     }
 }
+
+mod doubly;

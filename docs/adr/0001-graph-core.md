@@ -677,6 +677,85 @@ pub fn query(g: &Graph, s: &Structure, b: &Bounds, filter: &str, limit: Limit)
     their bound (M2: 18,173 and 1,971), 0 failing.
   - **Ultimaker (`--release`, one thread; before the fix round):** 16,784 of 17,062 planar faces and 11,659 of 13,083 cylinder
     and cone faces mesh in Rust (81.6% of its 34,840 faces): 574,206 triangles, edges and faces in 1.45 s.
+- **M3b's realised sphere and torus faces** (#212), in `src/mesh/analytic.rs`. The rules are under
+  "Faces in scope" below. The golden's slack on them is `A·((1 + κ·B)²/cos a − 1) + d·L` plus the
+  vertex gaps (κ the largest curvature): a flat element within B of the surface and within a of its
+  normal covers between `(1 − κ·B)²` and `(1 + κ·B)²/cos a` of the surface's area. It holds while
+  κ·B < 1, and assumes the triangle's normal within a of the surface's everywhere, where the mesher
+  checks it at the vertices. Every compared face can fail (round 3): a face counts only if its whole
+  slack, relative part and bound together, is under half its area, so a mesh of no, half or twice
+  the area fails, for planes, cylinders and cones too. The mesh at the file's d, the one users get,
+  is always checked (round 4): where its slack there is finite it must be within it, or the face
+  fails. A face whose slack there is half its area or more (a small radius, a narrow face along
+  curved edges) is then meshed again at the largest d/2ⁿ that its radius, area and edges predict
+  brings the slack under 0.4 of it; on a sphere or torus, where Rust meshes only above the
+  uncertainty, else at the largest d above it so predicted, or, where even the smallest d is
+  predicted past 0.4 but under a half, under halfway from there to a half (just above the
+  uncertainty no torus triangle passes). It must fit there too; one for which no d tried is predicted to decide, or
+  whose finer mesh routes or still misses the half, is listed by name with its reason. The area a
+  slack is taken against is always OCCT's: in an unjoined part each unused OCCT face's of its kind
+  that its mesh at the file's d is within the slack of, the nearest first, never the mesh's own, so
+  a mesh of no area there fails too (`tests/mesh_faces.rs`).
+  - **nist-pmi and occt-import-js (round 4's code; macOS, the Kernel job's counts; Ubuntu's in
+    brackets where they differ):** of the sphere and torus faces, 622 [621] within their bound (worst
+    4.17e-1 relative, within a slack under half the area), 546 [545] of them at a finer d, of
+    the 585 [584] whose slack is at least half their area at the file's d (64 of those with no finite
+    slack there, κ·B ≥ 1); 54 [55] routed (`rs-fail:degenerate triangle` 33 [34], #227;
+    `loop:self-touching` 9, `loop:degenerate` 7, `curve:off-surface` 3, `rs-fail:cdt-touching` 1, an
+    edge 1); 39 not compared, by reasons that don't depend on their mesh: 21 for which no d above
+    their file's uncertainty is predicted to bring the slack under half their area (κ·B ≥ 1 for 16),
+    all in `nist_ftc_07_asme1_ap242-e2.stp`, whose uncertainty is 0.127 mm; and 18 whose finer mesh
+    routes `rs-fail:deflection` (8 in `nist_ftc_07_asme1_rd.stp`, 6 in
+    `nist_ftc_07_asme1_ap242-e2.stp` at d from 0.135 to 0.137, 4 in `nist_stc_10_asme1_ap242-e2.stp`). Of the
+    review's eight in `nist_ftc_07_asme1_ap242-e2.stp` said to decide at d = 0.13, #5187 and #6360
+    do at d ≈ 0.137; the other six route `rs-fail:deflection` there; just above the uncertainty all eight route `too many
+    points`, since no torus triangle passes there. 1 failing: `HEAD_BACK.stp` #314, below. Of the
+    cylinder and cone faces, 4,764 [4,772] within (664 [676] at a finer d, of 665 [677]), 49 [41]
+    routed as in M3a (Ubuntu: `loop:degenerate` 5, not 13), 1 not compared
+    (`nist_stc_07_asme1_ap242-e3.stp` #8057, whose finer mesh routes `rs-fail:cdt-touching`); of
+    the planar faces, 2,545 exact and 243 within (2 at a finer d), 6 routed. The mesh at the file's
+    d, now always checked, fails on no face but #314, and no face's reference is its own mesh. 8,174
+    [8,181] of the 9,009 faces are compared and within their bound (90.7% [90.8%]), none of the
+    not-compared or failing ones among them. Round 2's "597 within" included faces whose slack, at
+    κ·B up to 1, was at least their whole area (the review's census: about 93 in the corpus), which
+    no mesh could fail.
+  - **`HEAD_BACK.stp` #314:** half a zone of a 60 mm sphere, bounded by a meridian B-spline through
+    both poles and a B-spline half circle of about 18 mm radius at x = 192.76 mm. Its exact area, 10,788.757 mm², is R² times its loop's solid angle, computed from the
+    file apart from Rust and OCCT (the curves evaluated exactly, the solid angle summed by Van
+    Oosterom and Strackee's formula; converged to 1e-3 mm²); Rust's mesh at d = 0.01 mm gives
+    10,788.716, and `head_back_s_half_zone_has_its_exact_area` pins it within 0.1%. OCCT gives
+    34,438.8 mm², the rest of the sphere; with only the sphere's reference direction (#246) turned
+    by 1°, the shape unchanged, it gives 10,789.4 ([#229](https://github.com/vig-os/stepv/issues/229)). The golden leaves it failing until the owner decides whether it
+    may carry an exception for this one face.
+  - **Round 2 (review of round 1):** on a torus, B's side is measured where the other loop crosses A's
+    own k: at B, a sample whose k differs, a slanted thin band's offset exceeded its width, and the
+    face meshed as the whole torus (54 of 480 modelled placements); the cut domain's (u, v) area under
+    4π² now checks it independently (round 3: at most 4π² within rounding, so the whole torus cut
+    along one ring that both bounds use meshes at every placement). Grid points keep half a step from the boundary, since a point
+    nearer a chord than the chord strays from its (u, v) image folds; a triangle no higher than the
+    uncertainty is never a fold. A face whose mesh certainly needs more points than the cap routes
+    before its triangulation, counted from its area (a sphere band at 1e-6 mm took 21 s of
+    triangulating its circles' collinear (u, v) points first, #224, #228), and one whose uncertainty
+    is at least d routes at once. A turn about a pole within rounding of none is a whole turn.
+  - **ABC and Ultimaker: not yet measured for M3b**, and M3a's numbers above, measured before its
+    review rounds, still stand to be replaced. Both need a local release build, which the host's
+    build volume had no room for (the receipt's `BLOCKED: disk`).
+  - **The corpus' sphere and torus faces (a census of their loops, local):** no seam edge on either
+    surface in any file, and no loop that wraps both ways. ABC (300 files): 3,872 torus faces, 2,847
+    of them one non-wrapping loop, 707 a band around the axis, 106 an elbow around the tube; 1,256
+    sphere faces, 783 of them with a loop through a pole. Ultimaker: 829 torus and 356 sphere faces.
+  - **Routed for the MVP (architect decision, 2026-12-31), Rust coverage in #225:** a full sphere
+    bounded by a `VERTEX_LOOP` at each pole (ABC 29, 38 with holes; `loop:pole`); a torus
+    `VERTEX_LOOP` at a regular point (ABC: 6 faces bounded by nothing else, 192 beside edge loops;
+    `loop:pole`). Also routed: 21 spindle tori in ABC and 7 in Ultimaker (`surface:degenerate
+    torus`).
+  - **Loops through a pole inside an edge (round 2):** a great circle through a pole, flattened, has
+    a point at the pole or a segment past it, where u jumps by π. A point within the uncertainty of the
+    pole crosses it as any pole vertex does; a segment within the uncertainty of the axis routes
+    `loop:through pole`, so rounding never picks the side. Edges through a pole not at a vertex (an
+    upper bound on what routes, since some have a point there): ABC 48 of 1,256 sphere faces,
+    Ultimaker 14 of 356, nist-pmi and occt-import-js 1 of 349. Meshing them needs a pole point on the
+    edge's shared polyline (M1): #226.
 - **G6b's realised replacement** (#139):
   - No placeholder outlives `Done`. `Placeholders::replace(delivered)` drops each leaf the kernel
     meshed, then `Placeholders::done` drops the rest and counts them: "N without geometry". The
@@ -818,9 +897,11 @@ lies on the surface within the representation context's uncertainty (`GLOBAL_UNC
 Otherwise the face is routed (`curve:off-surface`).
 - **Each boundary point is mapped to (u, v) by closed-form inversion** of the analytic surface. No
   p-curves are needed, and no projection, which is #51's hot spot.
-- **Periodic surfaces:** u is unwrapped continuously along each loop. A seam edge (the same
-  `EDGE_CURVE` twice in one loop, with opposite senses) becomes the two sides of the cut.
-- **Sphere poles** are degenerate points, handled explicitly.
+- **Periodic surfaces:** u is unwrapped continuously along each loop, and on a torus v too. A seam
+  edge (the same `EDGE_CURVE` twice in one loop, with opposite senses) becomes the two sides of the
+  cut, in either direction.
+- **Sphere poles** are degenerate points, handled as the cone's apex is: a pole line at v = ±π/2
+  (M3b, below).
 - **The uncertainty floor (owner decision #210, 2026-11-24).** The meshers use
   `max(declared length uncertainty, 1e-7 mm)` (`mesh::face::FLOOR_MM`). 1e-7 mm is OCCT's confusion
   tolerance (`Precision::Confusion()`), so Rust and the golden oracle agree on what lies on a surface.
@@ -899,16 +980,61 @@ Otherwise the face is routed (`curve:off-surface`).
   exhausts memory. A fold at the apex (a 3-D area under 1e-9 of its edges' product)
   routes `rs-fail:degenerate triangle` as a guard (#213). Spheres and tori (M3b) curve in both
   directions and keep the grid.
-- **Doubly curved surfaces (sphere, torus; M3b, #212): boundary triangles up to about 4/3·d.** M1
-  flattens an edge until its chord sags d, and a flat triangle on that chord dips deeper than the chord
-  unless its third vertex lies in the chord's diametral disk. On a sphere of radius R, a triangle whose
-  sides each sag at most d (side s with `R − √(R² − s²/4) ≤ d`) lies deepest at its circumcentre when
-  it is acute, `R − √(R² − ρ_c²)`. Its largest angle is at least 60°, so `ρ_c = s/(2·sin C) ≤ s/√3`,
-  `ρ_c² ≤ (4/3)·(s/2)²`, and the depth is at most `R − √(R² − (4/3)·(2Rd − d²)) = (4/3)·d·(1 + O(d/R))`.
-  An obtuse triangle is deepest on its longest side, at most d. So boundary triangles on doubly curved
-  surfaces are held to that bound, and interior triangles, whose sides are grid steps, stay at d or
-  below. Rejected: edges at d/2 (a cost on every edge of every face) and Steiner points next to the
-  boundary.
+- **Doubly curved surfaces (sphere, torus; M3b, #212): boundary triangles up to B ≈ 4/3·d (architect
+  decision, 2026-11-24; proof below).** M1 flattens an edge until its chord sags d, and a flat triangle
+  on that chord dips deeper than the chord unless its third vertex lies in the chord's diametral disk.
+  So interior triangles are held to d and triangles on a boundary chord (a triangulation constraint
+  that is no virtual seam's) to
+  `B(R, d) = R − √(R² − (4/3)·(2Rd − d²)) = (4/3)·d + (2/9)·d²/R + O(d³/R²)`, and at least d, with R
+  the surface's least radius of curvature: r on a sphere, `min(m, r − m)` on a torus. Rejected: edges
+  at d/2 (a cost on every edge of every face) and Steiner points next to the boundary.
+  - **The constant 4/3 is exact, on any surface, to second order.** Over its tangent plane the surface
+    is locally `z = ½·Q(x)`, Q its second fundamental form, of either sign or indefinite (a torus' inner
+    half is saddle-shaped). The flat triangle on `(x_i, ½Q(x_i))` is at `p = Σλ_i·x_i` (λ ≥ 0, Σλ = 1)
+    a height `E(p) = ½·Σλ_i·Q(x_i) − ½·Q(p)` from it. Expanding `Q(x_i) = Q(p) + 2·B(p, x_i − p) +
+    Q(x_i − p)` with Σλ_i·(x_i − p) = 0 gives `E(p) = ½·Σλ_i·Q(x_i − p) = ½·Σ_{i<j} λ_i·λ_j·Q(x_i − x_j)`
+    (the second form is the polarisation of `Σλ_i·|x_i − p|² = Σ_{i<j} λ_i·λ_j·|x_i − x_j|²`). A side's
+    chord sags `Q(e)/8`, at its midpoint. If each sags at most d, `|Q(e_ij)| ≤ 8d`, so
+    `|E(p)| ≤ 4d·Σ_{i<j} λ_i·λ_j = 2d·(1 − Σλ_i²) ≤ 2d·(1 − 1/3) = (4/3)·d`, with equality at the centroid
+    exactly when all three `Q(e_ij) = 8d`: the equilateral triangle on a sphere. So no rule below 4/3·d
+    can be met by every triangle whose sides each sag d.
+  - **On a sphere of radius R it is exact.** A flat triangle T on the sphere is deepest at the foot o
+    of the centre on its plane when o is inside T (T acute or right), `R − √(R² − ρ_c²)` with ρ_c its
+    circumradius. Its largest angle C is then in [60°, 90°], so `ρ_c = s_C/(2·sin C) ≤ s/√3`, with s
+    its longest side. A side of length s sags `R − √(R² − s²/4) ≤ d`, so `s²/4 ≤ 2Rd − d²`, and
+    `ρ_c² ≤ s²/3 = (4/3)·(s²/4) ≤ (4/3)·(2Rd − d²)`: the depth is at most `B(R, d)`. When o is outside T
+    (T obtuse), o lies beyond the longest side on its perpendicular bisector, so T's point nearest o
+    is that side's midpoint, and the depth is that side's sag, at most d. Equality: the equilateral
+    triangle whose sides sag d (`the_chord_bound_is_the_equilateral_worst_case`). When
+    `(4/3)·(2Rd − d²) > R²` (d > R/2) B is R, which every triangle meets.
+  - **On a torus** B takes the sphere's form at the torus' sharpest curvature: its normal curvatures
+    are 1/m along a meridian and `cos v/(r + m·cos v)`, at most `1/(r − m)`, along a parallel, and B's
+    correction beyond 4/3·d grows with the curvature. Unlike the sphere's, that is not a proven worst
+    case of the exact torus beyond second order. What a returned mesh guarantees doesn't rest on it:
+    every triangle is checked against a proven upper bound on its deviation (below), so each one on a
+    boundary chord is within B and every other within d, or the face routes.
+  - **It can be met.** As a triangle's third vertex nears its chord, its deviation tends to the
+    chord's sag, at most d: refinement adds the failing triangle's (u, v) centroid, which takes the
+    apex a third of the way to the chord each round. A face still beyond the bound after 16 rounds
+    routes (`rs-fail:deflection`).
+- **The deviation bounds the mesher checks on doubly curved surfaces (M3b).** Each is an upper bound
+  on the distance from the surface of every point of the flat triangle T, not a sample, for vertices
+  within the uncertainty ε of the surface:
+  - **Sphere: exact.** Every point of T is within `max_i |v_i − c| ≤ R + ε` of the centre (the norm is
+    convex) and at least `dist(c, T)` from it, so it lies within `max(R − dist(c, T), ε)` of the
+    sphere. `dist(c, T)` is the distance to the foot of c on T's plane when that lies inside T, else
+    to T's nearest side.
+  - **Torus, vertices within Δu ≤ π in u.** In cylindrical coordinates (ρ, h) about the axis, a point
+    `p = Σλ_i·v_i` of T has `h(p) = Σλ_i·h_i` and `ρ̄ = Σλ_i·ρ_i ≥ ρ(p) ≥ cos(Δu/2)·ρ̄` (its component
+    along the window's bisector is at least that, the ADR's cylinder argument). So the point
+    `(ρ̄, h(p))` lies in the flat triangle t′ of the meridian points `(ρ_i, h_i)`, and p's own meridian
+    point is it moved towards the axis by at most `W = ρ_max·(1 − cos(Δu/2))`. With F the distance from
+    the tube's centre (r, 0), 1-Lipschitz and convex: `F(ρ̄, h) ∈ [dist((r, 0), t′), m + ε]`, and so
+    `F(p) − m ∈ [−(M + W), ε + W]`, `M = m − dist((r, 0), t′)`. When every `ρ_i ≤ r`, ρ(p) and ρ̄ are both
+    ≤ r, where F decreases with ρ, so moving towards the axis only increases F: `F(p) − m ∈ [−M, ε + W]`.
+    The bound is the larger magnitude. It is exact to second order where both curvatures have one sign
+    (the outer half), and loose by up to the difference of the two parts on the inner, saddle half,
+    where such a triangle routes rather than meets a tighter bound (a hardening issue).
 - **Triangulation:** a constrained Delaunay triangulation in (u, v), plus interior Steiner points on
   the curved directions at the deflection's step. Triangles outside the outer loop or inside a hole are
   removed by a flood from the constraints.
@@ -1012,12 +1138,10 @@ a view are indistinguishable:
         lies inside the surface, short of it by at most `r_max · (1 − cos(Δu / 2))`, where r_max is
         the largest of the vertices' radii. A convex combination of radial vectors within an angular
         window Δu has a norm of at least cos(Δu/2) times the combined radius;
-      - sphere: if the vertices lie within an angle θ ≤ π/2 of some direction from the centre, every
-        point of the triangle is at least R·cos θ from the centre, so the deviation is at most
-        `R · (1 − cos θ)`. Over π/2 the bound says nothing, and the triangle fails the gate;
-    - **tori are checked by sampling**: the centroid, the edge midpoints and a 4 × 4 barycentric grid
-      per triangle, each against the closed-form distance. A sample can miss the worst point, so this
-      is labelled sampled in the report. An analytic torus bound is later work (§5).
+      - sphere and torus: the bounds the mesher itself checks (M3b, "The deviation bounds the mesher
+        checks on doubly curved surfaces"): exact on the sphere, the window-and-meridian bound on a
+        torus. On these surfaces a triangle on a boundary chord is held to the chord bound B ≈ 4/3·d
+        rather than d (architect decision, proof above), and the gate takes the same split;
   - **Against OCCT:** per product, the symmetric Hausdorff distance between the Rust mesh and OCCT's
     mesh of the same leaf is at most 2·d, because each is within d of the true surface.
     - It is **sampled**, and a sampled Hausdorff distance only **under-estimates** the true one: it can
@@ -1271,7 +1395,7 @@ for `relations` candidates, and keeps its text policy at the tool boundary on to
   - the graph cached on disk, a mmappable table keyed like the outline artifact;
   - tighter arc, sphere and torus boxes;
   - a curvature-adaptive step on ellipses (§2.6);
-  - an analytic per-triangle deviation bound on tori, replacing the sampled check (§2.6).
+  - a tighter torus deviation bound on the inner, saddle half (§2.6, M3b).
 - **Coverage:**
   - per-face routing (v2) with prescribed edge polylines in OCCT and a re-sync after healing;
   - B-spline and swept surfaces in Rust, one ledger signature at a time;
@@ -1320,7 +1444,7 @@ run memory-bounded, one heavy job at a time.
 | **M1b** B-spline edge polylines (MVP, required) | De Boor evaluation and knot-insertion subdivision, rational weights > 0, complex-form curves, flattened to the same contract | As M1a, plus corpus curves against OCCT's edge polylines from `--edges`: within d | `nix develop -c cargo test mesh::edges` |
 | **M2** Planar faces with holes | Plane inversion, `spade` CDT with the outer loop and holes, flood removal, exact normals, routing on `try_add_constraint` failure | Area equals the topology's face area within 1e-6 relative on planar corpus faces; the 1,250-hole plate (ABC `00000046`) meshes, with its time and memory reported against OCCT's 7.7 s and 4.2 GB | `nix develop -c cargo test mesh::plane` |
 | **M3** Cylinder, cone, sphere, torus (split: **M3a** cylinder and cone, seams, poles and the #210 floor, #145; **M3b** sphere and torus, #212) | Closed-form (u, v) inversion after the on-surface check, u unwrapped on periodic surfaces, seams, poles, Steiner grid at the deflection step | Fixture solids (full and partial cylinders, cones to the apex, spheres with poles, tori, a cylinder–cylinder intersection with B-spline edges) mesh watertight (every interior edge used by exactly two triangles); area within the deflection's bound of the topology's area | `nix develop -c cargo test mesh::analytic` |
-| **M4a** Classify + ledger + rayon meshing | `classify`, `mesh_product`, the ledger with reason signatures, rayon over products, the ledger in `--info`; `just fastpath-corpus` runs both gates | **The surface gate** (every triangle within d of the exact surface) and **the OCCT gate** (sampled symmetric Hausdorff ≤ 2·d per product, distances recorded): 0 failures over the corpus; `Part::is_well_formed` on every Rust part | `nix develop -c cargo test --test fastpath` and `nix develop -c just fastpath-corpus` |
+| **M4a** Classify + ledger + rayon meshing | `classify`, `mesh_product`, the ledger with reason signatures, rayon over products, the ledger in `--info`; `just fastpath-corpus` runs both gates | **The surface gate** (every triangle within d of the exact surface, a boundary triangle on a sphere or torus within B, §2.6) and **the OCCT gate** (sampled symmetric Hausdorff ≤ 2·d per product, distances recorded): 0 failures over the corpus; `Part::is_well_formed` on every Rust part | `nix develop -c cargo test --test fastpath` and `nix develop -c just fastpath-corpus` |
 | **M4b** The combined view | The viewer and the CLI combining Rust products with OCCT's routed ones (OCCT still runs on the whole file), the viewer's ledger status line, the cache key's `mesh::VERSION`, an entry only for a complete composed scene | Headless viewer test: Rust products replace their placeholders before `Done`, OCCT's routed ones at `Done`, and nothing is drawn twice; changing `mesh::VERSION` misses the cache; a killed OCCT run caches nothing | `nix develop -c cargo test --test view` and `nix develop -c cargo test --test cache` |
 | **M5** The kernel transfers only routed products | `stepv-occt --products <ids>` via `TransferEntity`, face and edge STEP entity ids in the output, the Rust side passing only routed products | **CI gate:** geometry and colours of routed products equal a full XCAF run on `tests/data`, `nist-pmi` and the G7 fixtures; the full corpus is recorded in the PR; **the timing report on Ultimaker:** first Rust product, first full view, the Rust share of products and triangles, against 42 s OCCT-only | `nix develop -c cargo test --test kernel_products` and `nix develop -c just fastpath-bench real-assembly` |
 
@@ -1341,6 +1465,6 @@ The first round's open questions, answered by the owner. They are binding for th
    the box, contains the exact geometry, and is styled like the box, never like geometry.
 4. **The mesh gate is 2·d against OCCT, tightened later.** The distances are recorded and the
    tightening is filed (§5). The extra gate, every triangle within d of the exact analytic surface,
-   needs no OCCT and is adopted too. It is an analytic per-triangle bound on planes, cylinders, cones
-   and spheres, and sampled on tori (§2.6). A sampled Hausdorff distance under-estimates the true one. The
-   samples are stated in §2.6.
+   needs no OCCT and is adopted too. It is an analytic per-triangle bound on every surface in scope
+   (§2.6; on spheres and tori a boundary triangle's is B ≈ 4/3·d, M3b). A sampled Hausdorff distance
+   under-estimates the true one. Its samples are stated in §2.6.

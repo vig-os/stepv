@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The Rust mesher, M3b: sphere and torus faces** ([#212](https://github.com/vig-os/stepv/issues/212), ADR-0001 §2.6):
+  - `stepv::mesh::analytic::mesh` also meshes `SPHERICAL_SURFACE` and `TOROIDAL_SURFACE` faces:
+    closed-form inversion, the sphere's poles as pole lines, a torus periodic in u and v (seam edges and
+    the virtual seam in either direction, holes moved into the domain's branch in both), a Steiner grid
+    at the circle step of each curved direction, centred in the domain, then centroid refinement
+  - Interior triangles are held to d and triangles on a boundary chord to the chord bound
+    `R − √(R² − (4/3)·(2Rd − d²))` ≈ 4/3·d (the worst case, proven exactly on a sphere and to second
+    order on a torus), each checked against a proven upper bound on its deviation (exact on the
+    sphere); folds route `rs-fail:degenerate triangle`
+  - Spindle and `DEGENERATE_TOROIDAL_SURFACE` tori route `surface:degenerate torus`; a torus loop
+    around the tube alone, loops wrapping both ways and `VERTEX_LOOP`s that are no pole route, as do a
+    loop through a sphere's pole between two of its points (`loop:through pole`), a deflection no
+    larger than the uncertainty, and a face whose mesh certainly needs more points than the cap,
+    counted from its area before anything is triangulated
+    ([#224](https://github.com/vig-os/stepv/issues/224))
+  - The golden (`tests/mesh_faces.rs`) compares sphere and torus faces with OCCT's areas too, and
+    every face it counts can fail: its whole slack is under half its area, else it is compared at a
+    finer d, else listed by name with its reason. Its mesh at the file's d is always checked, a finer
+    d only adds to it, and its reference area is always OCCT's, never the mesh's own
 - **The Rust mesher, M3a: cylinder and cone faces** ([#145](https://github.com/vig-os/stepv/issues/145), ADR-0001 §2.6):
   - `stepv::mesh::analytic::mesh` meshes an `ADVANCED_FACE` on a `CYLINDRICAL_SURFACE` or
     `CONICAL_SURFACE`: closed-form (u, v) inversion after the on-surface check, u unwrapped along each
