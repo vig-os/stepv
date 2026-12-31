@@ -68,8 +68,11 @@
 //! covers more than (`loop:seam-unresolved`). The whole torus cut along one
 //! ring that both its bounds use covers exactly 4π², and so meshes: the
 //! check allows rounding (1e-9 relative) above 4π², and a domain a turn
-//! too large exceeds it by the face's own area, which no face of positive
-//! width within the uncertainty matches. One loop that wraps once in u, alone: the seam
+//! too large exceeds it by the face's own (u, v) area. So the check misses
+//! only a face whose (u, v) area is under 4π²·1e-9, a band under
+//! 2π·1e-9 ≈ 6.3e-9 rad wide: at most 6.3e-9·(m + r) mm across, within the
+//! 1e-7 mm floor of the uncertainty only on a torus with m + r under
+//! 16 mm, wider beyond. One loop that wraps once in u, alone: the seam
 //! runs to the pole on the face's side, a `VERTEX_LOOP`'s (on a sphere it
 //! must be that pole, else `loop:pole`), or the cone's apex, or the
 //! sphere's pole. Its interior points lie on the surface at the grid step.

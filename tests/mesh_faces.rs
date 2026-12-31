@@ -25,13 +25,19 @@
 //!
 //! **Every compared face can fail.** A face counts as within its bound only
 //! if its whole slack, relative part and bound together, is under half its
-//! area, so a mesh of no area, of half the area or of twice it fails. A
-//! face whose slack at the file's d is past that (a small radius, or a
-//! narrow face along curved edges) is meshed again at the largest d/2ⁿ
-//! that its radius, area and edges predict brings the slack under 0.4 of
-//! it (above the uncertainty on a sphere or torus), and compared there; one for which no such d exists, or whose
-//! finer mesh routes or still misses the half, is listed by name with its
-//! reason, never passed.
+//! area, so a mesh of no area, of half the area or of twice it fails. Its
+//! mesh at the file's d, the one users get, is always checked: where its
+//! slack there is finite, it must be within it, or the face fails. A face
+//! whose slack there is half its area or more (a small radius, or a narrow
+//! face along curved edges) is then meshed again, at the largest d/2ⁿ that
+//! its radius, area and edges predict brings the slack under 0.4 of it,
+//! else at the smallest d allowed (on a sphere or torus just above the
+//! uncertainty, where Rust meshes), and must fit there too. One for which
+//! no d tried is predicted to decide, or whose finer mesh routes or still
+//! misses the half, is listed by name with its reason, never passed. The
+//! area a slack is taken against is always OCCT's, never the mesh's own:
+//! in an unjoined part, that of each unused OCCT face of the face's kind
+//! its mesh at the file's d is within the slack of, the nearest first.
 //!
 //! **The exact boundary.** The mesh is bounded by chords of the edge
 //! polylines, OCCT's area by the exact curves. So the mesh area is compared
@@ -77,6 +83,7 @@
 mod corpus;
 mod stepgen;
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -115,9 +122,11 @@ struct Tally {
     inconsistent: usize,
     failing: Vec<String>,
     not_compared: Vec<String>,
-    /// Faces whose slack at the file's d is at least half their area, and
-    /// those of them compared at a finer d.
+    /// Faces whose slack at the file's d is at least half their area, those
+    /// of them with no finite slack there (κ·B ≥ 1), and those compared at a
+    /// finer d.
     coarse: usize,
+    unbounded: usize,
     refined: usize,
     /// Faces whose slack stays at least half their area at every d tried,
     /// or whose finer mesh routes: listed, not compared.
@@ -605,18 +614,10 @@ impl Rust<'_> {
         .map_err(|r| r.to_string())
     }
 
-    /// `f`'s [`Measured`] area, against the reference area `x` (OCCT's when
-    /// the join holds, else the mesh's own): at the file's d, else at a
-    /// finer d where the slack decides (module docs); `None` when it routes
-    /// or isn't compared, each counted in `all`.
-    fn measure(
-        &self,
-        f: Node,
-        k: Kind,
-        x: Option<f64>,
-        here: &str,
-        all: &mut Tally,
-    ) -> Option<Measured> {
+    /// `f`'s [`Measured`] area at the file's d; `None` when it routes, its
+    /// boundary can't be read or a vertex is off its curve beyond the
+    /// uncertainty, each counted in `all`.
+    fn at_files_d(&self, f: Node, k: Kind, here: &str, all: &mut Tally) -> Option<Measured> {
         all.floored += usize::from(self.ctx.floored);
         let mesh = match self.mesh_at(f, k, &self.polylines, self.tol) {
             Ok(m) => m,
@@ -630,10 +631,9 @@ impl Rust<'_> {
             }
         };
         let s = self.ctx.mm_per_unit;
-        let id = self.g.id(f).0;
         let Some(m) = measure(self.g, f, k, &mesh, &self.polylines, s, self.tol) else {
             all.failing
-                .push(format!("{here} face #{id}: boundary unread"));
+                .push(format!("{here} face #{}: boundary unread", self.g.id(f).0));
             return None;
         };
         // A vertex off its curve beyond the uncertainty: the file defines no
@@ -642,16 +642,44 @@ impl Rust<'_> {
             all.inconsistent += 1;
             return None;
         }
-        let x = x.unwrap_or(m.area);
-        if m.decides(x) {
-            return Some(m);
-        }
-        all.coarse += 1;
-        // The largest d/2ⁿ whose slack, predicted from the face's radius (its
-        // κ·B), area and curved edges' length, is under 0.4 of `x`; on a
-        // sphere or torus above the uncertainty, where Rust meshes (it
-        // routes a d no larger).
+        all.unbounded += usize::from(!m.rel.is_finite());
+        Some(m.with(m.area * WRONG_AT_D.with(Cell::get)))
+    }
+
+    /// `m`, `f`'s measure at the file's d, against the reference area `x`,
+    /// an OCCT face's (module docs). With a finite slack it must be within
+    /// it, or the face fails; where the slack decides, that is the verdict.
+    /// Else `f` is meshed again at the largest d/2ⁿ whose slack, predicted
+    /// from the face's radius (its κ·B), its curved edges' length and `x`,
+    /// is under 0.4 of `x`, the smallest d allowed last (on a sphere or
+    /// torus just above the uncertainty, where Rust meshes: it routes a d
+    /// no larger), and that mesh must fit too. `finer` keeps the finer
+    /// meshes by d, for the next candidate `x`. No verdict depends on `m`'s
+    /// area but through `|m.area − x|`: its slack comes from the file.
+    fn against(
+        &self,
+        f: Node,
+        k: Kind,
+        m: &Measured,
+        x: f64,
+        finer: &mut HashMap<u64, Result<Measured, Verdict>>,
+    ) -> Verdict {
         let (d, a) = (self.tol.linear(), self.tol.angular());
+        let off = |m: &Measured, d: f64| {
+            format!(
+                "area {} at d = {d}, OCCT {x} (rel {:.2e}, slack {:.2e})",
+                m.area,
+                (m.area - x).abs() / x,
+                m.slack(x)
+            )
+        };
+        if m.rel.is_finite() && (m.area - x).abs() > m.slack(x) {
+            return Verdict::Fails(format!("{}, the file's d", off(m, d)));
+        }
+        if m.decides(x) {
+            return Verdict::Fits(*m, false);
+        }
+        let s = self.ctx.mm_per_unit;
         let predicted =
             |t: Tolerance| rel_at(self.g, f, k, s, t) * x + t.linear() * m.chords + m.gaps;
         let floor = if k == Kind::Doubly {
@@ -659,55 +687,58 @@ impl Rust<'_> {
         } else {
             0.
         };
-        let finer = (1..=24)
+        let smallest = (floor > 0.)
+            .then(|| Tolerance::from_mm(floor.next_up(), a))
+            .flatten();
+        let Some(t) = (1..=24)
             .filter_map(|n| Tolerance::from_mm(d / f64::from(1u32 << n), a))
             .take_while(|t| t.linear() > floor)
-            .find(|&t| predicted(t) < 0.4 * x);
-        let undecided = |why: String| format!("{here} face #{id}: {why}");
-        let Some(t) = finer else {
-            all.undecided.push(undecided(format!(
-                "slack {:.3} of its area at d = {d}, its vertex gaps {:.3}, no d down to {floor} \
-                 predicted under 0.4",
+            .chain(smallest)
+            .find(|&t| predicted(t) < 0.4 * x)
+        else {
+            return Verdict::Undecided(format!(
+                "slack {:.3} of OCCT's {x} at d = {d}, its vertex gaps {:.3}, no d down to \
+                 {floor} predicted under 0.4",
                 m.slack(x) / x,
                 m.gaps / x
-            )));
-            return None;
+            ));
         };
-        let polylines = Polylines::build(self.g, face_edges(self.g, f), s, t);
-        let m = match self.mesh_at(f, k, &polylines, t) {
-            Ok(mesh) => measure(self.g, f, k, &mesh, &polylines, s, t),
-            Err(r) => {
-                all.undecided
-                    .push(undecided(format!("routed at d = {}: {r}", t.linear())));
-                return None;
-            }
-        };
-        let Some(m) = m else {
-            all.failing.push(undecided("boundary unread".into()));
-            return None;
-        };
-        if !m.decides(x) {
-            all.undecided.push(undecided(format!(
-                "slack {:.3} of its area at d = {}",
-                m.slack(x) / x,
+        let fine = finer.entry(t.linear().to_bits()).or_insert_with(|| {
+            let polylines = Polylines::build(self.g, face_edges(self.g, f), s, t);
+            let mesh = self
+                .mesh_at(f, k, &polylines, t)
+                .map_err(|r| Verdict::Undecided(format!("routed at d = {}: {r}", t.linear())))?;
+            measure(self.g, f, k, &mesh, &polylines, s, t)
+                .ok_or_else(|| Verdict::Fails(format!("boundary unread at d = {}", t.linear())))
+        });
+        match &*fine {
+            Err(v) => v.clone(),
+            Ok(fm) if !fm.decides(x) => Verdict::Undecided(format!(
+                "slack {:.3} of OCCT's {x} at d = {}",
+                fm.slack(x) / x,
                 t.linear()
-            )));
-            return None;
+            )),
+            Ok(fm) if !fm.fits(x) => Verdict::Fails(off(fm, t.linear())),
+            Ok(fm) => Verdict::Fits(*fm, true),
         }
-        all.refined += 1;
-        Some(m)
     }
 
     /// Compares `faces` with OCCT's `occt` faces by value, where the join by
-    /// position fails: each Rust area must fit an OCCT plane face's, each
-    /// OCCT face used once, the tightest bounds matched first so a loose one
-    /// can't take another face's partner.
+    /// position fails: each Rust face must fit an OCCT face's area of its
+    /// kind, each OCCT face used once, the tightest bounds matched first so
+    /// a loose one can't take another face's partner.
     fn by_value(&self, faces: &[Node], occt: &[&topology::Face], here: &str, all: &mut [Tally; 3]) {
         for k in KINDS {
             self.by_value_of(k, faces, occt, here, &mut all[k as usize]);
         }
     }
 
+    /// [`Self::by_value`] for faces of kind `k`. A face's reference areas
+    /// are the unused OCCT faces' its mesh at the file's d is within the
+    /// slack of (every one, where that slack isn't finite), the nearest
+    /// first, each judged by [`Self::against`]: the first it fits is its
+    /// partner. One that fits none fails, a mesh of no area included,
+    /// unless against one of them its slack decides at no d tried.
     fn by_value_of(
         &self,
         k: Kind,
@@ -724,27 +755,69 @@ impl Rust<'_> {
         let mut mine: Vec<(Node, Measured)> = faces
             .iter()
             .filter(|&&f| kind(self.g, f) == Some(k))
-            .filter_map(|&f| Some((f, self.measure(f, k, None, here, all)?)))
+            .filter_map(|&f| Some((f, self.at_files_d(f, k, here, all)?)))
             .collect();
         mine.sort_by(|a, b| a.1.bound.total_cmp(&b.1.bound));
         for (f, m) in mine {
-            let gap = |k: usize| (left[k] - m.area).abs();
-            let best = (0..left.len())
-                .filter(|&k| m.fits(left[k]))
-                .min_by(|&i, &j| gap(i).total_cmp(&gap(j)));
-            match best {
-                Some(k) => {
-                    m.tally(left.swap_remove(k), all);
+            let id = self.g.id(f).0;
+            let gap = |j: usize| (left[j] - m.area).abs();
+            let mut near: Vec<usize> = (0..left.len())
+                .filter(|&j| !m.rel.is_finite() || gap(j) <= m.slack(left[j]))
+                .collect();
+            near.sort_by(|&i, &j| gap(i).total_cmp(&gap(j)));
+            let (mut finer, mut undecided) = (HashMap::new(), None);
+            let mut partner = None;
+            for j in near {
+                match self.against(f, k, &m, left[j], &mut finer) {
+                    Verdict::Fits(fm, refined) => {
+                        partner = Some((j, fm, refined));
+                        break;
+                    }
+                    Verdict::Undecided(why) => {
+                        undecided.get_or_insert(format!("against OCCT's {}: {why}", left[j]));
+                    }
+                    Verdict::Fails(_) => {}
+                }
+            }
+            match (partner, undecided) {
+                (Some((j, fm, refined)), _) => {
+                    let x = left.swap_remove(j);
+                    all.coarse += usize::from(!m.decides(x));
+                    all.refined += usize::from(refined);
+                    fm.tally(x, all);
                     all.by_value += 1;
                 }
-                None => all.failing.push(format!(
-                    "{here} face #{}: area {} fits no OCCT {k:?} face (unjoined)",
-                    self.g.id(f).0,
+                (None, Some(why)) => {
+                    all.coarse += 1;
+                    all.undecided
+                        .push(format!("{here} face #{id}: {why} (unjoined)"));
+                }
+                (None, None) => all.failing.push(format!(
+                    "{here} face #{id}: area {} at the file's d fits no OCCT {k:?} face \
+                     (unjoined)",
                     m.area
                 )),
             }
         }
     }
+}
+
+/// A face's verdict against a reference area.
+#[derive(Clone, Debug)]
+enum Verdict {
+    /// Within its bound, at the file's d or (`true`) at a finer one.
+    Fits(Measured, bool),
+    Fails(String),
+    /// Its slack decides at no d tried, or its finer mesh routes.
+    Undecided(String),
+}
+
+thread_local! {
+    /// Test-only: the factor on every mesh area at the file's d, a wrong
+    /// mesh injected (1 in the golden).
+    static WRONG_AT_D: Cell<f64> = const { Cell::new(1.) };
+    /// Test-only: every part compared by value, as if its join failed.
+    static UNJOINED: Cell<bool> = const { Cell::new(false) };
 }
 
 fn check(input: &Path, all: &mut [Tally; 3]) -> Result<(), String> {
@@ -817,7 +890,7 @@ fn check(input: &Path, all: &mut [Tally; 3]) -> Result<(), String> {
         for (&i, m) in parts.iter().zip(&mine) {
             let faces: Vec<Node> = m.faces.iter().map(|f| f.face).collect();
             let points = face_points(&scene.parts[i], &topo.parts[i].transform);
-            if join_fails(&g, &b, &faces, proto(i), &points).is_some() {
+            if UNJOINED.with(Cell::get) || join_fails(&g, &b, &faces, proto(i), &points).is_some() {
                 all[0].unjoined += 1;
                 let occt: Vec<_> = proto(i).faces.iter().collect();
                 rust.by_value(&faces, &occt, &here, all);
@@ -828,20 +901,25 @@ fn check(input: &Path, all: &mut [Tally; 3]) -> Result<(), String> {
                     continue;
                 };
                 let all = &mut all[k as usize];
-                let Some(m) = rust.measure(f, k, Some(of.area), &here, all) else {
+                let Some(m) = rust.at_files_d(f, k, &here, all) else {
                     continue;
                 };
                 let id = g.id(f).0;
-                if !m.fits(of.area) {
-                    all.failing.push(format!(
-                        "{here} face #{id}: area {}, OCCT {} (rel {:.2e}, bound {:.2e})",
-                        m.area,
-                        of.area,
-                        (m.area - of.area).abs() / of.area,
-                        m.bound
-                    ));
-                    continue;
-                }
+                all.coarse += usize::from(!m.decides(of.area));
+                let m = match rust.against(f, k, &m, of.area, &mut HashMap::new()) {
+                    Verdict::Fits(m, refined) => {
+                        all.refined += usize::from(refined);
+                        m
+                    }
+                    Verdict::Fails(why) => {
+                        all.failing.push(format!("{here} face #{id}: {why}"));
+                        continue;
+                    }
+                    Verdict::Undecided(why) => {
+                        all.undecided.push(format!("{here} face #{id}: {why}"));
+                        continue;
+                    }
+                };
                 m.tally(of.area, all);
                 let Surface::Plane { normal, .. } = of.surface else {
                     continue;
@@ -896,8 +974,9 @@ fn run(files: &[PathBuf]) -> [Tally; 3] {
             "mesh faces, {name}: {} matched exactly, {} within their bound (worst {:.2e} \
              relative); {} routed {:?}; {} with a vertex off its curve beyond the uncertainty, \
              not compared (#207); {} under a floored uncertainty (uncertainty:floored, #210); \
-             {} with a slack of half their area or more at the file's d, {} of them compared at \
-             a finer d, {} not compared {:?}; {} failing; {} normals opposite to OCCT's",
+             {} with a slack of half their area or more at the file's d ({} of them with no \
+             finite slack there, κ·B ≥ 1), {} of them compared at a finer d, {} not compared \
+             {:?}; {} failing; {} normals opposite to OCCT's",
             t.exact,
             t.bounded,
             t.worst,
@@ -906,6 +985,7 @@ fn run(files: &[PathBuf]) -> [Tally; 3] {
             t.inconsistent,
             t.floored,
             t.coarse,
+            t.unbounded,
             t.refined,
             t.undecided.len(),
             t.undecided,
@@ -1010,10 +1090,10 @@ fn perforated_plate() -> PathBuf {
     part_file("perforated-plate.step", 1e-7, &item, &f.out)
 }
 
-#[test]
-fn tests_data_faces_match_occts_areas() {
-    // `multifile/bracket.step` is left out: its parts' geometry is in the
-    // other files, which the kernel reads and the graph doesn't (#92).
+/// tests/data's files and the generated ones. `multifile/bracket.step` is
+/// left out: its parts' geometry is in the other files, which the kernel
+/// reads and the graph doesn't (#92).
+fn tests_data() -> Vec<PathBuf> {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
     let mut files = [
         "assembly.step",
@@ -1026,7 +1106,39 @@ fn tests_data_faces_match_occts_areas() {
     files.push(perforated_plate());
     files.push(shaft());
     files.push(belts());
-    let all = run(&files);
+    files
+}
+
+/// A 0.5 mm band about the outer equator of a torus of radii 20 and 5
+/// (v from −0.05 to 0.05, 78.5 mm²), bounded by two circles, and a shaft
+/// 280 mm off that makes the file's d about 0.31 mm: there the strip
+/// between the band's chords and its rings, d·L, is more than its area, so
+/// the golden meshes it again at d/8.
+fn narrow_band() -> PathBuf {
+    let mut f = F::new();
+    let a = f.ax([0.; 3]);
+    let torus = f.add(&format!("TOROIDAL_SURFACE('',#{a},20.,5.)"));
+    let (z, r) = (5. * 0.05f64.sin(), 20. + 5. * 0.05f64.cos());
+    let lo = f.circle_bound([0., 0., -z], r, true);
+    let hi = f.circle_bound([0., 0., z], r, false);
+    let mut faces = vec![f.face(&[lo, hi], torus)];
+    faces.extend(f.shaft([280., 0., 0.], 2., 10., false));
+    let item = f.item(&faces, false);
+    part_file("narrow-band.step", 1e-7, &item, &f.out)
+}
+
+/// The message of the golden's caught `run`, which must have failed.
+fn failure(r: std::thread::Result<[Tally; 3]>) -> String {
+    let e = r.expect_err("the golden passed");
+    e.downcast_ref::<String>()
+        .cloned()
+        .or_else(|| e.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        .unwrap_or_default()
+}
+
+#[test]
+fn tests_data_faces_match_occts_areas() {
+    let all = run(&tests_data());
     assert!(
         all[0].exact >= 2,
         "the plate and tests/data's planes compare"
@@ -1036,6 +1148,43 @@ fn tests_data_faces_match_occts_areas() {
         all[2].bounded >= 2,
         "the sphere's and the torus' bands compare"
     );
+}
+
+#[test]
+fn a_wrong_mesh_at_the_files_d_fails_though_a_finer_one_fits() {
+    // The re-review's case (PR #222): the narrow band, meshed at the
+    // file's d as the whole torus (3,948 mm²), was compared at d/8 only,
+    // and passed. Here its mesh at the file's d is made three times its
+    // area, outside its slack there, and its finer mesh left alone.
+    let files = [narrow_band(), perforated_plate()];
+    WRONG_AT_D.with(|c| c.set(3.));
+    let r = std::panic::catch_unwind(|| run(&files));
+    WRONG_AT_D.with(|c| c.set(1.));
+    let why = failure(r);
+    assert!(
+        why.contains("narrow-band.step") && why.contains("the file's d"),
+        "{why}"
+    );
+}
+
+#[test]
+fn a_mesh_of_no_area_fits_no_occt_face_in_an_unjoined_part() {
+    // Every part compared by value, every mesh area at the file's d made
+    // 0: a face of each kind fails, against OCCT's areas, never its own 0
+    // (which at 8f78309 left such a face "not compared").
+    let files = tests_data();
+    UNJOINED.with(|c| c.set(true));
+    WRONG_AT_D.with(|c| c.set(0.));
+    let r = std::panic::catch_unwind(|| run(&files));
+    WRONG_AT_D.with(|c| c.set(1.));
+    UNJOINED.with(|c| c.set(false));
+    let why = failure(r);
+    for k in KINDS {
+        assert!(
+            why.contains(&format!("fits no OCCT {k:?} face (unjoined)")),
+            "{k:?}: {why}"
+        );
+    }
 }
 
 #[test]
@@ -1075,22 +1224,24 @@ fn a_mesh_of_no_half_or_twice_the_area_never_fits() {
     }
 }
 
-/// HEAD_BACK.stp's face #314 (CAx-IF s1-c5-214, in occt-import-js): a lune
-/// of a sphere of radius 60 mm between two meridian B-splines through both
-/// poles. Its exact area, 10,788.757 mm², is R² times its loop's solid
+/// HEAD_BACK.stp's face #314 (CAx-IF s1-c5-214, in occt-import-js): half a
+/// zone of a sphere of radius 60 mm, bounded by a meridian B-spline through
+/// both poles and a B-spline half circle of about 18 mm radius at
+/// x = 192.76 mm. Its exact area, 10,788.757 mm², is R² times its loop's solid
 /// angle, computed apart from Rust and OCCT: the loop's circles and
 /// B-splines evaluated from the file (de Boor), 32,000 points an edge, the
 /// solid angle summed by Van Oosterom and Strackee's formula from a point
 /// inside; 2,000 and 8,000 points give 10,788.7569 and 10,788.7567. Its
 /// B-splines lie up to 2.4e-4 mm off the sphere, so the face is defined to
-/// about 0.1 mm². OCCT gives 34,438.8 mm², the rest of the sphere
-/// (PR #222). Rust's mesh at d = 0.01 mm (the file's uncertainty is
+/// about 0.1 mm². OCCT gives 34,438.8 mm², the rest of the sphere, and
+/// 10,789.4 mm² once the sphere's reference direction is turned by 1°,
+/// the shape unchanged (#229). Rust's mesh at d = 0.01 mm (the file's uncertainty is
 /// 0.005 mm) and a = 0.5° must fit it within a slack under 0.1% of it,
 /// which Rust's area at the file's d, 10,775.3 mm², would not.
 #[test]
-fn head_back_s_lune_has_its_exact_area() {
+fn head_back_s_half_zone_has_its_exact_area() {
     const EXACT: f64 = 10_788.757;
-    let test = "head_back_s_lune_has_its_exact_area";
+    let test = "head_back_s_half_zone_has_its_exact_area";
     let Some(files) = corpus_files(test) else {
         return;
     };
