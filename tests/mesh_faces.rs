@@ -87,6 +87,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use corpus::{apply, corpus_files, edges_of, invert, kernel_summary};
@@ -1127,6 +1128,14 @@ fn narrow_band() -> PathBuf {
     part_file("narrow-band.step", 1e-7, &item, &f.out)
 }
 
+/// The golden, one run at a time: under `cargo test` its tests share a
+/// process, in which the kernel's outputs and the generated files are named
+/// by the process and the file alone.
+fn one_at_a_time() -> MutexGuard<'static, ()> {
+    static GOLDEN: Mutex<()> = Mutex::new(());
+    GOLDEN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// The message of the golden's caught `run`, which must have failed.
 fn failure(r: std::thread::Result<[Tally; 3]>) -> String {
     let e = r.expect_err("the golden passed");
@@ -1138,6 +1147,7 @@ fn failure(r: std::thread::Result<[Tally; 3]>) -> String {
 
 #[test]
 fn tests_data_faces_match_occts_areas() {
+    let _one = one_at_a_time();
     let all = run(&tests_data());
     assert!(
         all[0].exact >= 2,
@@ -1156,6 +1166,7 @@ fn a_wrong_mesh_at_the_files_d_fails_though_a_finer_one_fits() {
     // file's d as the whole torus (3,948 mm²), was compared at d/8 only,
     // and passed. Here its mesh at the file's d is made three times its
     // area, outside its slack there, and its finer mesh left alone.
+    let _one = one_at_a_time();
     let files = [narrow_band(), perforated_plate()];
     WRONG_AT_D.with(|c| c.set(3.));
     let r = std::panic::catch_unwind(|| run(&files));
@@ -1172,6 +1183,7 @@ fn a_mesh_of_no_area_fits_no_occt_face_in_an_unjoined_part() {
     // Every part compared by value, every mesh area at the file's d made
     // 0: a face of each kind fails, against OCCT's areas, never its own 0
     // (which at 8f78309 left such a face "not compared").
+    let _one = one_at_a_time();
     let files = tests_data();
     UNJOINED.with(|c| c.set(true));
     WRONG_AT_D.with(|c| c.set(0.));
@@ -1190,6 +1202,7 @@ fn a_mesh_of_no_area_fits_no_occt_face_in_an_unjoined_part() {
 #[test]
 fn corpus_faces_match_occts_areas() {
     if let Some(files) = corpus_files("mesh_faces") {
+        let _one = one_at_a_time();
         let all = run(&files);
         assert!(all[1].bounded > 0, "no cylinder or cone compared");
         assert!(all[2].bounded > 0, "no sphere or torus compared");
