@@ -662,15 +662,20 @@ pub fn query(g: &Graph, s: &Structure, b: &Bounds, filter: &str, limit: Limit)
   which planar faces now share. The rules are under "Faces in scope" below. The golden is
   `tests/mesh_faces.rs`: a cylinder's or cone's mesh area within `A·(1 − cos a) + d·L` of OCCT's (L the
   curved edges' length), plus the vertex gaps as for planes.
-  - **nist-pmi and occt-import-js (CI):** 4,761 cylinder and cone faces within their bound, 53 routed
-    (`curve:off-surface` 18, `loop:degenerate` 13, and others), 0 failing; planar unchanged (2,545 exact).
-  - **ABC (local, 298 of 300 files; `00000046` and `00000048` left out as in M2):** 31,584 of 36,905
+  - **nist-pmi and occt-import-js (CI, macos-15, after the fix round):** 4,765 cylinder and cone faces
+    within their bound, 49 routed (`curve:off-surface` 18, `loop:degenerate` 13, `loop:self-touching` 7,
+    `loop:seam-crosses` 4, `rs-fail:deflection` 4, `rs-fail:cdt-touching` 2, an edge 1), 0 failing; planar
+    unchanged (2,545 exact, 243 bounded). The 4 that routed `rs-fail:orientation` before it, holes off
+    the branch, now mesh, and the 4 that routed `rs-fail:cdt-crossing` route `loop:seam-crosses`. Ubuntu's
+    counts differ slightly (libm), and weren't produced in this run.
+  - **ABC (local, 298 of 300 files; `00000046` and `00000048` left out as in M2; measured before the fix
+    round, to be re-measured):** 31,584 of 36,905
     cylinder and cone faces match (85.6%), 0 failing. None route `loop:seam-unresolved`, which ~16.5k
     would without the virtual seam. 4,979 route `curve:off-surface`, beyond the floor.
   - **The floor's effect on ABC (#210):** planar `curve:off-surface` fell from 5,703 to 1,269, and faces
     with a vertex off its curve from 4,788 to 339. 24,848 planar faces match exactly and 4,159 within
     their bound (M2: 18,173 and 1,971), 0 failing.
-  - **Ultimaker (`--release`, one thread):** 16,784 of 17,062 planar faces and 11,659 of 13,083 cylinder
+  - **Ultimaker (`--release`, one thread; before the fix round):** 16,784 of 17,062 planar faces and 11,659 of 13,083 cylinder
     and cone faces mesh in Rust (81.6% of its 34,840 faces): 574,206 triangles, edges and faces in 1.45 s.
 - **G6b's realised replacement** (#139):
   - No placeholder outlives `Done`. `Placeholders::replace(delivered)` drops each leaf the kernel
