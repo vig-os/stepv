@@ -850,16 +850,28 @@ Otherwise the face is routed (`curve:off-surface`).
   every loop but the domain's outer boundary is then moved by the multiple of 2π that puts it inside that
   boundary in (u, v). The boundary is the cut-open loop when a virtual seam cuts the face, else the loop
   of widest u span (a real seam edge's loop, or a partial face's outer loop, which encloses the others).
-  Each point of the loop that lies inside exactly one 2π-translate of the boundary names that multiple.
-  A point on the boundary (in any translate) names none, so a vertex the loop shares with the boundary,
-  such as A, doesn't decide, and the result doesn't depend on where the loop's walk starts. The test is
-  against the boundary at the point's own v, so a slanted seam, virtual or real, is met where it runs.
-  - One multiple named: the loop moves by it.
-  - Two named: the loop crosses the seam. Across a virtual seam it routes `loop:seam-crosses`. Across a
-    seam edge it routes `rs-fail:cdt-crossing`, the route of loops that cross: its edges cross the seam
-    edge, so the file's face is invalid, not a seam our cut made.
-  - None named (every point on the boundary, or outside it): the loop stays where it is, and the
-    triangulation routes it (its points coincide with the boundary's, or it lies outside the face).
+  The loop's vertices shared with the boundary (one 3-D point, bit for bit: A, B or any other) decide
+  nothing, and its first other point decides by the 2π-translate of the boundary it lies inside. The test
+  is against the boundary at the point's own v, so a slanted seam, virtual or real, is met where it
+  runs. Every such point of a valid loop decides alike, so the result doesn't depend on where the loop's
+  walk starts. The shared vertices then take the boundary's own (u, v), so the two loops meet at one
+  vertex whatever the rounding of their unwrapping.
+  - Inside one translate: the loop moves by its multiple.
+  - On a boundary segment: the loops touch, and the face routes as the triangulation would
+    (`loop:seam-crosses` on a virtual seam's segment, else `rs-fail:cdt-touching`).
+  - Inside none or several: the loop lies outside the face and stays where it is; the triangulation
+    routes it.
+  - A loop across the seam is placed by whichever point comes first and crosses a seam copy either way.
+    Across a virtual seam it routes `loop:seam-crosses`. Across a seam edge it routes
+    `rs-fail:cdt-crossing`, the route of loops that cross: its edges cross the seam edge, so the file's
+    face is invalid, not a seam our cut made.
+  - A loop all of whose vertices are shared stays at its raw branch: it meshes if that is the domain's,
+    else it routes `rs-fail:orientation`.
+  - **Cost:** a hash of the boundary's m points, one lookup per loop point, and one point-in-polygon
+    test per loop against at most 3 candidate translates: O(m + Σ n + L·m) for L loops of n points, at
+    worst O(L·m). Testing every point would be n·m per loop, over 10¹⁰ segment tests at 10⁵ × 10⁵.
+  - B, the seam's end on the second loop, moves by a whole number of turns, `2π·round(Δ/2π)`, so its
+    unwrapped u carries no rounding of the shift.
 
   The seam's segments are also added to the triangulation last, so any other loop that crosses a virtual
   seam is found adding the seam's segment and routes `loop:seam-crosses`. Without this rule, a hole at

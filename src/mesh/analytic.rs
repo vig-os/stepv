@@ -52,16 +52,20 @@
 //! **One branch of u.** Each loop is unwrapped from its own raw u, so every
 //! loop but the domain's outer boundary (the cut-open loop, else the loop
 //! of widest u span: a seam edge's, or a partial face's outer loop) is
-//! moved by the multiple of 2π that puts it inside that boundary. Each of
-//! its points inside exactly one translate of it names that translate's
-//! multiple; a point on the boundary names none, so a vertex it shares with
-//! the boundary doesn't decide, and no start vertex is special. That tests
-//! each point against the boundary at its own v, so a slanted seam, virtual
-//! or real, is met where it runs. Points naming two multiples mean the loop
-//! crosses the seam: `loop:seam-crosses` when the seam is virtual, and
-//! `rs-fail:cdt-crossing` when it is a seam edge, which the loop's edges
-//! then cross. A loop no point decides (all on the boundary, or outside
-//! it) is left where it is, and the triangulation routes it.
+//! moved by the multiple of 2π that puts it inside that boundary. Its
+//! vertices shared with the boundary (A, B, any) decide nothing, and its
+//! first other point decides: the translate of the boundary it lies inside,
+//! tested at the point's own v, so a slanted seam, virtual or real, is met
+//! where it runs. Every such point of a valid loop decides alike, so no
+//! start vertex is special. The shared vertices then take the boundary's
+//! (u, v), so the loops meet at one vertex. A loop across the seam crosses
+//! one of its copies wherever it is put: `loop:seam-crosses` when the seam
+//! is virtual (its segments go last), `rs-fail:cdt-crossing` when it is a
+//! seam edge, which the loop's edges then cross. A loop whose vertices are
+//! all shared stays at its raw branch: it meshes if that is the domain's,
+//! else it routes `rs-fail:orientation`. The cost is O(m + Σ n + L·m) for a
+//! boundary of m points and L loops of n points: one point of each loop is
+//! tested against the boundary, at worst O(L·m).
 //!
 //! **Steiner grid.** The triangulation runs in scaled coordinates
 //! `(u·s_u, v·s_v)`: s_u the largest radius on the boundary, s_v the length
@@ -96,6 +100,7 @@
 //! Triangles wind counter-clockwise about them. Every coordinate is finite,
 //! or the face is routed (`non-finite point`).
 
+use std::collections::HashMap;
 use std::f64::consts::{PI, TAU};
 
 use super::edges::{EdgePoint, Polylines, Tolerance};
@@ -397,61 +402,84 @@ fn encloses(lp: &[Vertex], [u, v]: [f64; 2]) -> bool {
     odd
 }
 
-/// Whether `q` lies on a segment of the polygon `lp` (exactly, in f64): on
-/// it, inside and outside are undecided.
-fn on_boundary(lp: &[Vertex], [u, v]: [f64; 2]) -> bool {
-    lp.iter().enumerate().any(|(k, a)| {
+/// The segment of the polygon `lp` that `q` lies on (exactly, in f64), as
+/// whether it is a virtual seam's: on it, inside and outside are undecided.
+fn touch(lp: &[Vertex], [u, v]: [f64; 2]) -> Option<bool> {
+    lp.iter().enumerate().find_map(|(k, a)| {
         let ([au, av], [bu, bv]) = (a.uv, lp[(k + 1) % lp.len()].uv);
-        (bu - au) * (v - av) == (bv - av) * (u - au)
+        ((bu - au) * (v - av) == (bv - av) * (u - au)
             && u >= au.min(bu)
             && u <= au.max(bu)
             && v >= av.min(bv)
-            && v <= av.max(bv)
+            && v <= av.max(bv))
+        .then_some(a.cut)
     })
 }
 
 /// Moves every loop but `loops[r]`, the domain's outer boundary in (u, v),
-/// into the one branch of u the domain covers (module docs). Each of its
-/// points off that boundary in every translate, inside exactly one
-/// translate of it, names a multiple of 2π; points on it name none. Every
-/// point counts, so the result doesn't depend on where the loop starts.
-/// One multiple named moves the loop by it; none (every point on the
-/// boundary, or outside it) leaves the loop where it is, for the
-/// triangulation to route; two mean the loop crosses the seam
-/// (`loop:seam-crosses` when `cut_open`, the seam virtual, else
-/// `rs-fail:cdt-crossing`: it crosses a seam edge).
-fn branch(loops: &mut [Vec<Vertex>], r: usize, cut_open: bool) -> Result<(), Route> {
+/// into the one branch of u the domain covers (module docs).
+///
+/// A loop's vertices shared with the boundary (one 3-D point, bit for bit)
+/// decide nothing. Its first other point decides: inside exactly one
+/// 2π-translate of the boundary, the loop moves by that multiple; on a
+/// boundary segment, the loops touch, and the face is routed as the
+/// triangulation would (`loop:seam-crosses` on a virtual seam's segment,
+/// else `rs-fail:cdt-touching`); inside none or several, the loop lies
+/// outside the face and stays where it is, for the triangulation to route.
+/// The shared vertices then take the boundary's (u, v) where they lie
+/// within rounding of it, so the two loops meet at one vertex. Every point
+/// of a valid loop but its shared ones lies strictly inside one translate,
+/// so the start vertex doesn't matter; a loop across the seam is placed by
+/// whichever point comes first, and crosses a seam copy either way, which
+/// the triangulation routes. A loop all of whose vertices are shared stays
+/// at its raw branch: it meshes if that is the domain's, else it routes
+/// `rs-fail:orientation`.
+///
+/// **Cost:** a hash of the boundary's m points, one lookup per loop point,
+/// and per loop one test of its deciding point against each of the at most
+/// ⌈(u span of the boundary)/2π⌉ + 1 ≤ 3 candidate translates, O(m) each:
+/// O(m + Σ n_l + L·m) for L loops of n_l points, at worst O(L·m), never a
+/// product of a loop's points and the boundary's.
+fn branch(loops: &mut [Vec<Vertex>], r: usize) -> Result<(), Route> {
     let us = || loops[r].iter().map(|q| q.uv[0]);
     let (lo, hi) = (us().fold(f64::MAX, f64::min), us().fold(f64::MIN, f64::max));
+    let mut shared: HashMap<[u64; 3], Vec<[f64; 2]>> = HashMap::new();
+    for q in &loops[r] {
+        shared.entry(q.p.map(f64::to_bits)).or_default().push(q.uv);
+    }
     for l in 0..loops.len() {
         if l == r {
             continue;
         }
-        let mut named = None;
-        for q in &loops[l] {
+        let mut turn = None;
+        if let Some(q) = loops[l]
+            .iter()
+            .find(|q| !shared.contains_key(&q.p.map(f64::to_bits)))
+        {
             let ks = ((lo - q.uv[0]) / TAU).ceil() as i64..=((hi - q.uv[0]) / TAU).floor() as i64;
             let at = |k: i64| [q.uv[0] + TAU * k as f64, q.uv[1]];
-            if ks.clone().any(|k| on_boundary(&loops[r], at(k))) {
-                continue;
+            if let Some(cut) = ks.clone().find_map(|k| touch(&loops[r], at(k))) {
+                return Err(route(if cut {
+                    "loop:seam-crosses"
+                } else {
+                    "rs-fail:cdt-touching"
+                }));
             }
             let mut inside = ks.filter(|&k| encloses(&loops[r], at(k)));
-            let (Some(k), None) = (inside.next(), inside.next()) else {
-                continue;
-            };
-            match named {
-                Some(m) if m != k => {
-                    return Err(route(if cut_open {
-                        "loop:seam-crosses"
-                    } else {
-                        "rs-fail:cdt-crossing"
-                    }));
-                }
-                _ => named = Some(k),
+            if let (Some(k), None) = (inside.next(), inside.next()) {
+                turn = Some(k);
             }
         }
-        if let Some(k) = named {
-            for q in &mut loops[l] {
+        for q in &mut loops[l] {
+            if let Some(k) = turn {
                 q.uv[0] += TAU * k as f64;
+            }
+            let near = |w: &&[f64; 2]| w[1] == q.uv[1] && (w[0] - q.uv[0]).abs() <= 1e-9;
+            if let Some(w) = shared
+                .get(&q.p.map(f64::to_bits))
+                .and_then(|ws| ws.iter().find(near))
+            {
+                q.uv = *w;
             }
         }
     }
@@ -537,7 +565,8 @@ fn mesh_uv(
                 .min_by(|&i, &k| gap(&two.vs[i]).abs().total_cmp(&gap(&two.vs[k]).abs()))
                 .ok_or(route("loop:degenerate"))?;
             let b = two.vs[j];
-            let to_b = a.uv[0] + gap(&b) - b.uv[0];
+            // A whole number of turns, so B moves by no rounding.
+            let to_b = TAU * ((a.uv[0] + gap(&b) - b.uv[0]) / TAU).round();
             let second: Vec<Vertex> = (two.vs[j..].iter().map(|&v| shift(v, to_b, false)))
                 .chain(
                     two.vs[..j]
@@ -584,7 +613,6 @@ fn mesh_uv(
         let us = || lp.iter().map(|q| q.uv[0]);
         us().fold(f64::MIN, f64::max) - us().fold(f64::MAX, f64::min)
     };
-    let cut_open = outer.is_some();
     let r = match outer {
         Some((lp, n)) => {
             budget = budget.checked_sub(2 * n).ok_or(route("too many points"))?;
@@ -594,7 +622,7 @@ fn mesh_uv(
         None => (0..loops.len()).max_by(|&i, &k| span(&loops[i]).total_cmp(&span(&loops[k]))),
     };
     if let Some(r) = r {
-        branch(&mut loops, r, cut_open)?;
+        branch(&mut loops, r)?;
     }
     let lo = loops
         .iter()

@@ -793,19 +793,24 @@ const W: f64 = 0.3;
 /// `per_z`: u from `uc − W` to `uc + W`, z from `z0` to `z1`, two rulings
 /// and two arcs, walked clockwise in (u, v). Its bound, its area and its
 /// arcs' length.
-fn window(
+fn window(f: &mut F, rho: &dyn Fn(f64) -> f64, per_z: f64, uc: f64, z: [f64; 2]) -> [f64; 3] {
+    window_w(f, rho, per_z, [uc, W], z)
+}
+
+/// [`window`] with u from `uc − w` to `uc + w`.
+fn window_w(
     f: &mut F,
     rho: &dyn Fn(f64) -> f64,
     per_z: f64,
-    uc: f64,
+    [uc, w]: [f64; 2],
     [z0, z1]: [f64; 2],
 ) -> [f64; 3] {
     let at = |u: f64, z: f64| [rho(z) * u.cos(), rho(z) * u.sin(), z];
     let pts = [
-        at(uc - W, z0),
-        at(uc - W, z1),
-        at(uc + W, z1),
-        at(uc + W, z0),
+        at(uc - w, z0),
+        at(uc - w, z1),
+        at(uc + w, z1),
+        at(uc + w, z0),
     ];
     let v: Vec<u32> = pts.iter().map(|&q| f.vertex(q)).collect();
     let (z, x) = ([0., 0., 1.], [1., 0., 0.]);
@@ -819,8 +824,8 @@ fn window(
     let (r0, r1) = (rho(z0), rho(z1));
     [
         f64::from(b),
-        W * (r0 + r1) * (z1 - z0) * per_z,
-        2. * W * (r0 + r1),
+        w * (r0 + r1) * (z1 - z0) * per_z,
+        2. * w * (r0 + r1),
     ]
 }
 
@@ -1191,14 +1196,16 @@ fn a_virtual_seams_interior_points_are_one_point_a_turn_apart() {
 fn holes_beside_a_slanted_seam() {
     // The top circle has three points (d = 0.6, a = 2.2), its nearest to
     // u_A = 0 at u = 0.797: the seam runs from (0, 0) to (0.797, 2), so at
-    // v it lies at u = 0.3985·v. The two holes span the same raw u, but the
-    // upper one (v 1.6 to 1.9, u −0.05 to 0.55) lies left of the seam there
-    // and belongs a turn on, the lower one (v 0.1 to 0.5, u 0.25 to 0.85)
-    // right of it and stays: only the seam's u at each hole's own v tells.
+    // v it lies at u = 0.3985·v, and the domain's u spans [0, 2π + 0.797].
+    // Both holes lie in u ∈ (0, 0.797), where both a raw u and a turn on fit
+    // that span, so only the seam's u at each hole's own v tells them apart:
+    // the upper one (v 1.6 to 1.9, u 0.08 to 0.58) lies left of the seam
+    // there and belongs a turn on, the lower one (v 0.1 to 0.5, u 0.25 to
+    // 0.75) right of it and stays.
     let coarse = Tolerance::from_mm(0.6, 2.2).unwrap();
     let mut f = F::default();
-    let [h1, a1, l1] = window(&mut f, &|_| 1., 1., 0.25, [1.6, 1.9]);
-    let [h2, a2, l2] = window(&mut f, &|_| 1., 1., 0.55, [0.1, 0.5]);
+    let [h1, a1, l1] = window_w(&mut f, &|_| 1., 1., [0.33, 0.25], [1.6, 1.9]);
+    let [h2, a2, l2] = window_w(&mut f, &|_| 1., 1., [0.5, 0.25], [0.1, 0.5]);
     let face = slanted_band_with(&mut f, PI / 3. - 0.25, &[h1 as u32, h2 as u32]);
     let (g, p, m) = run_with(&f, face, coarse, false);
     let m = m.unwrap();
@@ -1270,4 +1277,61 @@ fn a_hole_across_a_seam_edge_routes_as_crossing_loops() {
         run_with(&f, face, tol(), false).2.unwrap_err(),
         reason("rs-fail:cdt-crossing")
     );
+}
+
+#[test]
+fn a_hole_sharing_b_meshes_whatever_the_rounding() {
+    // B, the top circle's vertex at u = φ, is the seam's end; the hole left
+    // of the seam shares it and belongs a turn on. Unwrapping rounds B's u
+    // (`(φ + π) − π` is seldom φ), so the shift that brings B to the seam
+    // must be a whole number of turns, and the hole's B must take the
+    // boundary's (u, v): else the two Bs differ by an ulp and the hole
+    // routes. Swept over φ, so that some φ round.
+    for k in 1..=24 {
+        let phi = 0.0016 * f64::from(k);
+        let corners = [
+            [phi, 2.],
+            [phi - 0.15, 1.5],
+            [phi - 0.5, 1.5],
+            [phi - 0.5, 1.8],
+        ];
+        let mut uz: Vec<[f64; 2]> = Vec::new();
+        for c in 0..4 {
+            let (a, b): ([f64; 2], [f64; 2]) = (corners[c], corners[(c + 1) % 4]);
+            let n = ((b[0] - a[0]).hypot(b[1] - a[1]) / 0.04).ceil() as usize;
+            uz.extend((0..n).map(|i| {
+                let s = i as f64 / n as f64;
+                [a[0] + s * (b[0] - a[0]), a[1] + s * (b[1] - a[1])]
+            }));
+        }
+        let twice: f64 = (0..4)
+            .map(|c| {
+                let (a, b) = (corners[c], corners[(c + 1) % 4]);
+                a[0] * b[1] - b[0] * a[1]
+            })
+            .sum();
+        let perimeter: f64 = (0..4)
+            .map(|c| {
+                let (a, b) = (corners[c], corners[(c + 1) % 4]);
+                (b[0] - a[0]).hypot(b[1] - a[1])
+            })
+            .sum();
+        let mut f = F::default();
+        let e = polygon(&mut f, &uz);
+        let hole = f.bound(&[(e, true)]);
+        let face = slanted_band_with(&mut f, phi, &[hole]);
+        let (g, p, m) = run_with(&f, face, tol(), false);
+        let m = m.unwrap_or_else(|r| panic!("φ = {phi}: {r}"));
+        let area = 4. * PI - twice.abs() / 2.;
+        check(
+            &g,
+            &p,
+            face,
+            &m,
+            &cylinder(1.),
+            area,
+            4. * PI + perimeter,
+            1.,
+        );
+    }
 }
