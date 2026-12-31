@@ -843,19 +843,28 @@ Otherwise the face is routed (`curve:off-surface`).
     3-D points, so the mesh is watertight once they are identified;
   - a seam that would cross or touch a loop (a hole across it) routes `loop:seam-crosses`; any other
     set of wrapping loops routes `loop:seam-unresolved`.
+
+  **Why:** it adds no point on any edge, so watertightness with the neighbouring faces is kept.
+  **Rejected:** cutting the loops at an isoline, which inserts points on shared edges and breaks it.
 - **One branch of u (M3a fix round).** Each loop is unwrapped from its own raw `atan2`, in (−π, π]. So
   every loop but the domain's outer boundary is then moved by the multiple of 2π that puts it inside that
   boundary in (u, v). The boundary is the cut-open loop when a virtual seam cuts the face, else the loop
   of widest u span (a real seam edge's loop, or a partial face's outer loop, which encloses the others).
-  The first point of the loop that lies inside exactly one 2π-translate of the boundary decides the
-  multiple. The test is against the boundary at the point's own v, so a slanted seam, virtual or real,
-  is met where it runs. A hole that does straddle the seam lands across it and routes
-  `loop:seam-crosses`: the seam's segments are added to the triangulation last, so any loop that
-  crosses a seam is found adding the seam's segment. Without this, a hole at u ≈ −π/2 on a band whose
-  domain is [0, 2π] lay outside it and routed `rs-fail:orientation` (the 4 such faces on nist-pmi).
+  Each point of the loop that lies inside exactly one 2π-translate of the boundary names that multiple.
+  A point on the boundary (in any translate) names none, so a vertex the loop shares with the boundary,
+  such as A, doesn't decide, and the result doesn't depend on where the loop's walk starts. The test is
+  against the boundary at the point's own v, so a slanted seam, virtual or real, is met where it runs.
+  - One multiple named: the loop moves by it.
+  - Two named: the loop crosses the seam. Across a virtual seam it routes `loop:seam-crosses`. Across a
+    seam edge it routes `rs-fail:cdt-crossing`, the route of loops that cross: its edges cross the seam
+    edge, so the file's face is invalid, not a seam our cut made.
+  - None named (every point on the boundary, or outside it): the loop stays where it is, and the
+    triangulation routes it (its points coincide with the boundary's, or it lies outside the face).
 
-  **Why:** it adds no point on any edge, so watertightness with the neighbouring faces is kept.
-  **Rejected:** cutting the loops at an isoline, which inserts points on shared edges and breaks it.
+  The seam's segments are also added to the triangulation last, so any other loop that crosses a virtual
+  seam is found adding the seam's segment and routes `loop:seam-crosses`. Without this rule, a hole at
+  u ≈ −π/2 on a band whose domain is [0, 2π] lay outside it and routed `rs-fail:orientation` (the 4 such
+  faces on nist-pmi).
 - **The cone's apex** is a pole: on its line in (u, v), one 3-D point is a run of vertices, one every
   half circle step in u, each with its own ruling's normal. The pole line's own triangles are
   degenerate and dropped.

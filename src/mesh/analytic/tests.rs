@@ -930,6 +930,11 @@ fn holes_in_a_cone_mesh_in_its_branch() {
 /// A band of the unit cylinder from z = 0 to 2, two circles, the top's
 /// vertex at u = `phi`: a virtual seam from u = 0 to the top point nearest.
 fn slanted_band(f: &mut F, phi: f64) -> u32 {
+    slanted_band_with(f, phi, &[])
+}
+
+/// [`slanted_band`] with the bounds `holes` too.
+fn slanted_band_with(f: &mut F, phi: f64, holes: &[u32]) -> u32 {
     let (z, x) = ([0., 0., 1.], [1., 0., 0.]);
     let v0 = f.vertex([1., 0., 0.]);
     let v1 = f.vertex([phi.cos(), phi.sin(), 2.]);
@@ -938,7 +943,7 @@ fn slanted_band(f: &mut F, phi: f64) -> u32 {
     let (lo, hi) = (f.edge(v0, v0, c0), f.edge(v1, v1, c1));
     let cyl = f.surface("CYLINDRICAL_SURFACE", [0.; 3], "1.");
     let (b0, b1) = (f.bound(&[(lo, true)]), f.bound(&[(hi, false)]));
-    f.face(&[b0, b1], cyl, true)
+    f.face(&[&[b0, b1][..], holes].concat(), cyl, true)
 }
 
 #[test]
@@ -1138,5 +1143,131 @@ fn the_other_nappe_and_misplaced_poles_route() {
     assert_eq!(
         run_with(&f, face, tol(), false).2.unwrap_err(),
         reason("loop:pole")
+    );
+}
+
+#[test]
+fn a_virtual_seams_interior_points_are_one_point_a_turn_apart() {
+    // A cone band from radius 1 (z = 2) down to 0.05 (z = 0.1), the small
+    // circle's vertex at u = 0.15: its points are 0.3 apart, so B lies
+    // 0.149 from u_A = 0, three of the big radius's seam steps (0.045).
+    // Each interior seam point is two vertices, one 3-D point bit for bit,
+    // their u 2π apart.
+    let t = 0.5f64.atan();
+    let mut f = F::default();
+    let (z, x) = ([0., 0., 1.], [1., 0., 0.]);
+    let phi = 0.15f64;
+    let big = f.vertex([1., 0., 2.]);
+    let small = f.vertex([0.05 * phi.cos(), 0.05 * phi.sin(), 0.1]);
+    let cb = f.circle([0., 0., 2.], z, x, 1.);
+    let cs = f.circle([0., 0., 0.1], z, [phi.cos(), phi.sin(), 0.], 0.05);
+    let (eb, es) = (f.edge(big, big, cb), f.edge(small, small, cs));
+    let surface = f.surface("CONICAL_SURFACE", [0., 0., 1.], "0.5,0.46364760900080611");
+    let (b0, b1) = (f.bound(&[(eb, false)]), f.bound(&[(es, true)]));
+    let face = f.face(&[b0, b1], surface, true);
+    let g = f.graph();
+    let p = Polylines::build(&g, g.of_type("EDGE_CURVE"), 1., tol());
+    let (m, uv) = mesh_uv(&g, node(&g, face), &p, CTX, tol(), false).unwrap();
+    let area = PI * 1.05 * 1.9 / t.cos();
+    check(&g, &p, face, &m, &cone(t), area, TAU * 1.05, 1.);
+    let mut at: HashMap<[u64; 3], Vec<usize>> = HashMap::new();
+    for i in m.points.len()..m.x.len() {
+        at.entry(m.point(i).map(f64::to_bits)).or_default().push(i);
+    }
+    let pairs: Vec<&Vec<usize>> = at.values().filter(|v| v.len() == 2).collect();
+    assert!(
+        pairs.len() >= 2,
+        "interior seam points, twice each: {}",
+        pairs.len()
+    );
+    for pair in pairs {
+        let (a, b) = (uv[pair[0]], uv[pair[1]]);
+        assert!(((a[0] - b[0]).abs() - TAU).abs() < 1e-9, "{a:?} {b:?}");
+        assert!((a[1] - b[1]).abs() < 1e-12, "{a:?} {b:?}");
+    }
+}
+
+#[test]
+fn holes_beside_a_slanted_seam() {
+    // The top circle has three points (d = 0.6, a = 2.2), its nearest to
+    // u_A = 0 at u = 0.797: the seam runs from (0, 0) to (0.797, 2), so at
+    // v it lies at u = 0.3985·v. The two holes span the same raw u, but the
+    // upper one (v 1.6 to 1.9, u −0.05 to 0.55) lies left of the seam there
+    // and belongs a turn on, the lower one (v 0.1 to 0.5, u 0.25 to 0.85)
+    // right of it and stays: only the seam's u at each hole's own v tells.
+    let coarse = Tolerance::from_mm(0.6, 2.2).unwrap();
+    let mut f = F::default();
+    let [h1, a1, l1] = window(&mut f, &|_| 1., 1., 0.25, [1.6, 1.9]);
+    let [h2, a2, l2] = window(&mut f, &|_| 1., 1., 0.55, [0.1, 0.5]);
+    let face = slanted_band_with(&mut f, PI / 3. - 0.25, &[h1 as u32, h2 as u32]);
+    let (g, p, m) = run_with(&f, face, coarse, false);
+    let m = m.unwrap();
+    let [area, length] = [4. * PI - a1 - a2, 4. * PI + l1 + l2];
+    check_within(&g, &p, face, &m, &cylinder(1.), [area, length, 1.], coarse);
+}
+
+#[test]
+fn a_hole_sharing_the_seams_vertex_meshes_from_every_start() {
+    // A hole left of the virtual seam (u from −0.5 to 0) with a vertex at
+    // A = (1, 0, 0) itself, on the domain's boundary in both translates: A
+    // decides nothing, so the hole moves a turn on whichever vertex its
+    // walk starts from. Its sides are a polyline on the surface, walked
+    // clockwise in (u, v).
+    let corners = [[0., 0.], [-0.5, 0.2], [-0.5, 0.5], [-0.15, 0.5]];
+    let mut uz: Vec<[f64; 2]> = Vec::new();
+    for k in 0..4 {
+        let (a, b): ([f64; 2], [f64; 2]) = (corners[k], corners[(k + 1) % 4]);
+        let n = ((b[0] - a[0]).hypot(b[1] - a[1]) / 0.04).ceil() as usize;
+        uz.extend((0..n).map(|i| {
+            let s = i as f64 / n as f64;
+            [a[0] + s * (b[0] - a[0]), a[1] + s * (b[1] - a[1])]
+        }));
+    }
+    let shoelace: f64 = (0..4)
+        .map(|k| {
+            let (a, b) = (corners[k], corners[(k + 1) % 4]);
+            a[0] * b[1] - b[0] * a[1]
+        })
+        .sum();
+    let perimeter: f64 = (0..4)
+        .map(|k| {
+            let (a, b) = (corners[k], corners[(k + 1) % 4]);
+            (b[0] - a[0]).hypot(b[1] - a[1])
+        })
+        .sum();
+    for start in 0..uz.len() {
+        let mut f = F::default();
+        let (b0, b1, cyl) = band(&mut f);
+        let mut turned = uz.clone();
+        turned.rotate_left(start);
+        let e = polygon(&mut f, &turned);
+        let hole = f.bound(&[(e, true)]);
+        let face = f.face(&[b0, b1, hole], cyl, true);
+        let (g, p, m) = run_with(&f, face, tol(), false);
+        let m = m.unwrap_or_else(|r| panic!("start {start}: {r}"));
+        let area = 4. * PI - shoelace.abs() / 2.;
+        check(
+            &g,
+            &p,
+            face,
+            &m,
+            &cylinder(1.),
+            area,
+            4. * PI + perimeter,
+            1.,
+        );
+    }
+}
+
+#[test]
+fn a_hole_across_a_seam_edge_routes_as_crossing_loops() {
+    // Across a real seam the hole's edges cross the seam edge: loops that
+    // cross (`rs-fail:cdt-crossing`), not a seam the mesher cut.
+    let mut f = F::default();
+    let [h, _, _] = window(&mut f, &|_| 1., 1., 0., [0.6, 1.4]);
+    let face = full_cylinder_with(&mut f, true, &[h as u32]);
+    assert_eq!(
+        run_with(&f, face, tol(), false).2.unwrap_err(),
+        reason("rs-fail:cdt-crossing")
     );
 }
