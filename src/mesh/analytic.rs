@@ -35,7 +35,13 @@
 //! its left, a loop crosses a pole at the low end of v (the apex, the south
 //! pole) towards +u and one at the high end towards −u (both reversed when
 //! not `same_sense`), by more than 0 and at most 2π: a full turn when it
-//! leaves along the edge it came by, as on a seam edge to the pole. The
+//! leaves along the edge it came by, as on a seam edge to the pole, taken
+//! as the nearest whole turn when rounding leaves within 1e-9 of one, and
+//! the next point at its own u moved by whole turns. A loop that passes a
+//! sphere's pole between two of its points (a polyline segment within the
+//! uncertainty of the axis, u jumping by π) is routed (`loop:through
+//! pole`), since rounding would pick the side; one with a point at the
+//! pole crosses it as above. The
 //! pole line's triangles are degenerate and dropped. Each pole vertex's
 //! normal is exact at its own u: the apex's ruling's, the sphere's axis.
 //!
@@ -53,9 +59,13 @@
 //! torus' v as its u. Two loops that wrap once in k and not across,
 //! oppositely: from A, the first point of one, it runs straight in (u, v)
 //! to B, the point of the other nearest A in k (within π). When the other
-//! direction is periodic too (a torus), B is moved by whole turns across to
-//! the face's side of A within a turn: left of a loop walked +u is +v, left
-//! of one walked +v is −u. One loop that wraps once in u, alone: the seam
+//! direction is periodic too (a torus), the other loop is moved by whole
+//! turns across to the face's side of A within a turn (left of a loop
+//! walked +u is +v, left of one walked +v is −u), measured where it crosses
+//! A's own k, not at B, whose k differs: on a slanted loop, by more than a
+//! thin band is wide. As an independent check, a torus face so cut open
+//! must cover less than (u, v)'s whole 4π², which one a turn too large
+//! covers more than (`loop:seam-unresolved`). One loop that wraps once in u, alone: the seam
 //! runs to the pole on the face's side, a `VERTEX_LOOP`'s (on a sphere it
 //! must be that pole, else `loop:pole`), or the cone's apex, or the
 //! sphere's pole. Its interior points lie on the surface at the grid step.
@@ -97,8 +107,21 @@
 //! virtual seam's interior points are spaced by it. On a sphere and a
 //! torus, both directions are curved, and a grid at those steps over the
 //! domain's box is added, its points strictly inside a triangle inside the
-//! face (so never on a constraint), every one counted against the cap
-//! before any is inserted; then the centroid refinement below. On a
+//! face (so never on a constraint) and at least half the smaller step from
+//! every boundary segment, every one counted against the cap before any is
+//! inserted; then the centroid refinement below. Nearer the boundary its
+//! own points resolve the face, and a point nearer a chord than the chord
+//! strays from its (u, v) image on the surface (on a doubly curved surface
+//! the image of a straight (u, v) segment is no geodesic) lies on the
+//! chord's far side in 3-D: a fold. Before anything is triangulated, a face
+//! whose mesh certainly needs more points than twice what is left of the
+//! cap is routed (`too many points`): any triangle within B covers at most
+//! `(3√3/4)·(2rB − B²)` of a sphere, and at most `2·acos(1 − B/(r − m))` by
+//! `4·acos(1 − B/m)` of a torus' (u, v) (its window and meridian bounds,
+//! below), so the face's area gives the triangles needed, and a
+//! triangulation has at most two per vertex, plus two per hole. A face
+//! whose uncertainty is at least d is routed first (`deflection below
+//! uncertainty`): no triangle's bound is below the uncertainty. On a
 //! cylinder or cone the straight direction v takes no row: the bound depends on a
 //! triangle's u span alone (below), and grid points beside a ruling edge
 //! into the apex make folds, triangles (apex, two points of one ruling) that
@@ -137,11 +160,15 @@
 //! **Folds.** A triangle at the apex whose 3-D area is under 1e-9 of its
 //! two edges' product, or any triangle turned against one of its vertices'
 //! normals, is a fold, and routes the face (`rs-fail:degenerate
-//! triangle`). On a cone it is a guard, since without points along the
-//! rulings none is made (#213). On a sphere, a pole vertex and two points
-//! of one meridian (near the pole, where (u, v) distorts most) make one
-//! the empty-circle test in (u, v) may accept, which the grid's centring
-//! keeps clear of the pole lines: none is made in the tests.
+//! triangle`). A triangle no higher over its longest side than the
+//! uncertainty is a segment within it, its normal noise, and never turned
+//! (two boundary points one in (u, v) but apart across the surface within
+//! the uncertainty make such slivers). On a cone it is a guard, since
+//! without points along the rulings none is made (#213). On a sphere, a
+//! pole vertex and two points of one meridian (near the pole, where (u, v)
+//! distorts most) make one the empty-circle test in (u, v) may accept,
+//! which the grid's centring keeps clear of the pole lines; and on either
+//! surface a point nearer a boundary chord than the chord strays (above).
 //!
 //! **Normals** are exact from the surface at each vertex's (u, v), flipped
 //! by `same_sense` and again when the face is reversed in its shell.
@@ -371,6 +398,7 @@ impl Surface {
         let (mut u, mut v) = (inv[k0].u, inv[k0].v);
         let mut vs = vec![vertex(k0, [u, v], false)];
         let mut pole: Option<usize> = None;
+        let mut last = k0;
         for step in 1..=n {
             let k = (k0 + step) % n;
             let q = &inv[k];
@@ -385,17 +413,31 @@ impl Surface {
                     // Towards +u about a pole at the low end of v (the apex,
                     // the south pole), −u at the high end, seen from the face.
                     let dir = if inv[pk].v > 0. { -ss } else { ss };
+                    // The turn about the pole, in (0, 2π]: a whole one when
+                    // it is within rounding of none (out and back along one
+                    // meridian), and q at its own u moved by whole turns.
                     let mut turn = (dir * (q.u - u)).rem_euclid(TAU);
-                    if turn == 0. {
+                    if turn <= ROUNDING * TAU || turn >= TAU * (1. - ROUNDING) {
                         turn = TAU;
                     }
-                    let nu = u + dir * turn;
+                    let nu = q.u + TAU * ((u + dir * turn - q.u) / TAU).round();
                     vs.push(vertex(pk, [u, inv[pk].v], true));
                     vs.push(vertex(pk, [nu, inv[pk].v], true));
                     nu
                 }
-                None => near(q.u, u),
+                None => {
+                    // A sphere's loop through a pole between two points:
+                    // u jumps by π there, and rounding would pick the side
+                    // (module docs).
+                    if self.shape == Elementary::Sphere
+                        && self.passes_axis(pts[last].1, pts[k].1, unc)
+                    {
+                        return Err(route("loop:through pole"));
+                    }
+                    near(q.u, u)
+                }
             };
+            last = k;
             let nv = if periodic_v { near(q.v, v) } else { q.v };
             if step == n {
                 let turns = [nu - vs[0].uv[0], nv - vs[0].uv[1]].map(|d| (d / TAU).round());
@@ -405,6 +447,68 @@ impl Surface {
             vs.push(vertex(k, [u, v], false));
         }
         unreachable!("the loop closes at step n")
+    }
+
+    /// A lower bound on the vertices of any mesh of the domain `loops`
+    /// (unscaled (u, v), the outer and its holes) whose triangles all meet
+    /// the chord bound B (module docs): its area over the largest a
+    /// triangle within B can cover, two triangles per vertex, less one per
+    /// hole; 0 off a sphere or torus. On a sphere the area is the 3-D one,
+    /// a triangle within B having `ρ² ≤ 2RB − B²` (ρ its circumradius, or
+    /// half its longest side when obtuse) and so at most `(3√3/4)·ρ²`; on a
+    /// torus the (u, v) one, a triangle within B spanning at most
+    /// `2·acos(1 − B/(r − m))` in u and `4·acos(1 − B/m)` in v, half their
+    /// product at most.
+    fn least_points(&self, loops: &[Vec<Vertex>], tol: Tolerance) -> f64 {
+        let b = self.chord_bound(tol.linear());
+        // Σ ∮ u·w(v) dv, by Simpson's rule per segment: ∫∫ w(v) du dv over
+        // the domain, its holes walked against the outer.
+        let weighed = |w: &dyn Fn(f64) -> f64| {
+            let sum: f64 = loops
+                .iter()
+                .flat_map(|lp| (0..lp.len()).map(move |k| (lp[k].uv, lp[(k + 1) % lp.len()].uv)))
+                .map(|(p, q)| {
+                    let at = |t: f64| (p[0] + t * (q[0] - p[0])) * w(p[1] + t * (q[1] - p[1]));
+                    (at(0.) + 4. * at(0.5) + at(1.)) / 6. * (q[1] - p[1])
+                })
+                .sum();
+            sum.abs()
+        };
+        let triangles = match self.shape {
+            Elementary::Sphere => {
+                let r = self.r;
+                let a = weighed(&|v: f64| r * r * v.cos());
+                // Every triangle on the sphere has ρ ≤ r.
+                let rho2 = if b < r { 2. * r * b - b * b } else { r * r };
+                a / (0.75 * 3f64.sqrt() * rho2)
+            }
+            Elementary::Torus(m) => {
+                let span = |rho: f64| 2. * (1. - b / rho).clamp(-1., 1.).acos();
+                weighed(&|_| 1.) / (span(self.r - m) * 2. * span(m) / 2.)
+            }
+            _ => return 0.,
+        };
+        triangles / 2. - (loops.len() as f64 - 1.)
+    }
+
+    /// Whether the segment from `p` to `q` passes the axis within `unc`
+    /// (and rounding), seen along it.
+    fn passes_axis(&self, p: [f64; 3], q: [f64; 3], unc: f64) -> bool {
+        let flat = |p: [f64; 3]| {
+            let w = sub(p, self.c);
+            [dot(w, self.x), dot(w, self.y)]
+        };
+        let (a, b) = (flat(p), flat(q));
+        let e = [b[0] - a[0], b[1] - a[1]];
+        let ee = e[0] * e[0] + e[1] * e[1];
+        let t = if ee > 0. {
+            (-(a[0] * e[0] + a[1] * e[1]) / ee).clamp(0., 1.)
+        } else {
+            0.
+        };
+        let tol =
+            unc + 8. * f64::EPSILON * (dot(p, p).sqrt() + dot(self.c, self.c).sqrt() + self.r);
+        (a[0] + t * e[0]).hypot(a[1] + t * e[1]) <= tol
     }
 
     /// The scales `(s_u, s_v)` and grid steps (in scaled units) for the
@@ -539,16 +643,81 @@ impl Surface {
 /// (u, v) when `flip`), as two vertices on one meridian and the third at a
 /// sphere's pole are; or, at a pole, of a 3-D area under 1e-9 of its two
 /// edges' product, as two vertices on one ruling and the third at the
-/// cone's apex are.
-fn fold(m: &FaceMesh, n: &[[f64; 3]], pole: &[bool], t: [u32; 3], flip: bool) -> bool {
+/// cone's apex are. A triangle no higher over its longest side than the
+/// uncertainty `unc` is a segment within it, its normal noise: never turned.
+fn fold(m: &FaceMesh, n: &[[f64; 3]], pole: &[bool], t: [u32; 3], flip: bool, unc: f64) -> bool {
     let sign = if flip { -1. } else { 1. };
     let [a, b, c] = t.map(|i| m.point(i as usize));
     let (e, f) = (sub(b, a), sub(c, a));
     let x = cross(e, f);
-    let turned = t.iter().any(|&i| sign * dot(x, n[i as usize]) <= 0.);
+    let longest = [e, f, sub(c, b)]
+        .map(|e| dot(e, e).sqrt())
+        .into_iter()
+        .fold(0., f64::max);
+    let turned =
+        dot(x, x).sqrt() > unc * longest && t.iter().any(|&i| sign * dot(x, n[i as usize]) <= 0.);
     turned
         || (t.iter().any(|&i| pole[i as usize])
             && dot(x, x).sqrt() <= ROUNDING * dot(e, e).sqrt() * dot(f, f).sqrt())
+}
+
+/// A segment's two ends in (u, v).
+type Segment = ([f64; 2], [f64; 2]);
+
+/// The points of `grid` at least `gap` from every segment of `loops`, all
+/// in scaled (u, v): the boundary's own points resolve the face nearer it,
+/// and a point nearer a chord than the chord strays from its (u, v) image
+/// on the surface would make a triangle turned against its normals (module
+/// docs). Segments are hashed into square cells of side `gap`; each cell a
+/// segment's box covers takes one of `budget` while the hash is built, and
+/// is given back after, so a long segment routes (`too many points`)
+/// instead of filling memory. O(cells + grid · segments per cell).
+fn clear_of(
+    loops: &[Vec<Vertex>],
+    grid: Vec<[f64; 2]>,
+    gap: f64,
+    budget: &mut usize,
+) -> Result<Vec<[f64; 2]>, Route> {
+    let cell = |q: [f64; 2]| q.map(|c| (c / gap).floor() as i64);
+    let mut cells: HashMap<[i64; 2], Vec<Segment>> = HashMap::new();
+    let mut taken = 0usize;
+    for lp in loops {
+        for k in 0..lp.len() {
+            let (a, b) = (lp[k].uv, lp[(k + 1) % lp.len()].uv);
+            let lo = cell([a[0].min(b[0]), a[1].min(b[1])]);
+            let hi = cell([a[0].max(b[0]), a[1].max(b[1])]);
+            let n = (hi[0] - lo[0] + 1) as f64 * (hi[1] - lo[1] + 1) as f64;
+            if n.is_nan() || n > (*budget - taken) as f64 {
+                return Err(route("too many points"));
+            }
+            taken += n as usize;
+            for i in lo[0]..=hi[0] {
+                for j in lo[1]..=hi[1] {
+                    cells.entry([i, j]).or_default().push((a, b));
+                }
+            }
+        }
+    }
+    let far = |q: [f64; 2]| {
+        let [ci, cj] = cell(q);
+        (ci - 1..=ci + 1).all(|i| {
+            (cj - 1..=cj + 1).all(|j| {
+                cells.get(&[i, j]).is_none_or(|ss| {
+                    ss.iter().all(|&(a, b)| {
+                        let (e, w) = ([b[0] - a[0], b[1] - a[1]], [q[0] - a[0], q[1] - a[1]]);
+                        let ee = e[0] * e[0] + e[1] * e[1];
+                        let t = if ee > 0. {
+                            ((w[0] * e[0] + w[1] * e[1]) / ee).clamp(0., 1.)
+                        } else {
+                            0.
+                        };
+                        (w[0] - t * e[0]).hypot(w[1] - t * e[1]) >= gap
+                    })
+                })
+            })
+        })
+    };
+    Ok(grid.into_iter().filter(|&q| far(q)).collect())
 }
 
 /// `lp` with a vertex on each grid column `u0 + k·du` along each pole's
@@ -594,6 +763,19 @@ fn fill_poles(lp: &[Vertex], u0: f64, du: f64, budget: &mut usize) -> Result<Vec
     Ok(out)
 }
 
+/// The signed area of the polygon `lp` in (u, v), positive
+/// counter-clockwise.
+fn area(lp: &[Vertex]) -> f64 {
+    let n = lp.len();
+    (0..n)
+        .map(|k| {
+            let ([au, av], [bu, bv]) = (lp[k].uv, lp[(k + 1) % n].uv);
+            au * bv - bu * av
+        })
+        .sum::<f64>()
+        / 2.
+}
+
 /// Whether `q` lies inside the polygon `lp` in (u, v), by the even-odd
 /// rule (a point on it may count either way).
 fn encloses(lp: &[Vertex], [u, v]: [f64; 2]) -> bool {
@@ -621,8 +803,14 @@ fn touch(lp: &[Vertex], [u, v]: [f64; 2]) -> Option<bool> {
     })
 }
 
+/// `uv` moved by `k` turns in u and in v.
+fn at_k(uv: [f64; 2], k: [i64; 2]) -> [f64; 2] {
+    [0, 1].map(|c| uv[c] + TAU * k[c] as f64)
+}
+
 /// Moves every loop but `loops[r]`, the domain's outer boundary in (u, v),
-/// into the one branch of u the domain covers (module docs).
+/// into the one branch of u (and of v, when `periodic_v`) the domain
+/// covers (module docs).
 ///
 /// A loop's vertices shared with the boundary (one 3-D point, bit for bit)
 /// decide nothing. Its first other point decides: inside exactly one
@@ -645,11 +833,6 @@ fn touch(lp: &[Vertex], [u, v]: [f64; 2]) -> Option<bool> {
 /// ⌈(u span of the boundary)/2π⌉ + 1 ≤ 3 candidate translates, O(m) each:
 /// O(m + Σ n_l + L·m) for L loops of n_l points, at worst O(L·m), never a
 /// product of a loop's points and the boundary's.
-/// `uv` moved by `k` turns in u and in v.
-fn at_k(uv: [f64; 2], k: [i64; 2]) -> [f64; 2] {
-    [0, 1].map(|c| uv[c] + TAU * k[c] as f64)
-}
-
 fn branch(loops: &mut [Vec<Vertex>], r: usize, periodic_v: bool) -> Result<(), Route> {
     let range = |k: usize| {
         let c = || loops[r].iter().map(move |q| q.uv[k]);
@@ -707,15 +890,18 @@ fn branch(loops: &mut [Vec<Vertex>], r: usize, periodic_v: bool) -> Result<(), R
     Ok(())
 }
 
-/// Meshes the `ADVANCED_FACE` `face` on a cylinder or cone from `edges`,
-/// which holds its edges' polylines, within `tol`; `reversed` when its shell
-/// uses it reversed.
+/// Meshes the `ADVANCED_FACE` `face` on a cylinder, cone, sphere or torus
+/// from `edges`, which holds its edges' polylines, within `tol`; `reversed`
+/// when its shell uses it reversed.
 ///
 /// # Errors
 /// The [`Route`] that sends it to OCCT (module docs and [`super::face`]):
-/// another surface, an edge without a polyline, a boundary point off the
-/// surface, wrapping loops no virtual seam resolves, a boundary the
-/// triangulation can't take exactly, or a triangle beyond the deflection.
+/// another surface or a degenerate torus, an edge without a polyline, a
+/// boundary point off the surface, a loop through a pole between its
+/// points, wrapping loops no virtual seam resolves, a deflection no larger
+/// than the uncertainty, more points than the cap, a boundary the
+/// triangulation can't take exactly, a fold, or a triangle beyond the
+/// deflection.
 pub fn mesh(
     g: &Graph,
     face: Node,
@@ -751,6 +937,11 @@ fn mesh_uv(
         shape,
         unc: ctx.uncertainty,
     };
+    // On a sphere or torus no triangle's deviation bound is below the
+    // uncertainty: at d no larger, no interior triangle could pass.
+    if s.doubly_curved() && ctx.uncertainty >= tol.linear() {
+        return Err(route("deflection below uncertainty"));
+    }
     let (mut loops, mut wraps, mut apex) = (Vec::new(), Vec::new(), None);
     for &b in &bounds {
         if let Some(v) = curve::vertex_loop(g, b) {
@@ -801,18 +992,39 @@ fn mesh_uv(
             // Whole numbers of turns, so B moves by no rounding.
             let mut to_b = [0.; 2];
             to_b[k] = TAU * ((a.uv[k] + gap(&b) - b.uv[k]) / TAU).round();
-            if o == 0 || periodic_v {
-                // Periodic across too: B on the face's side of A, within a
-                // turn (left of a loop walked +u is +v, of one walked +v −u).
-                let side = if k == 0 { 1. } else { -1. } * one.turns[k] * ss;
-                let delta = b.uv[o] - a.uv[o];
-                let mut t = (side * delta).rem_euclid(TAU);
-                if t == 0. {
-                    t = TAU;
-                }
-                to_b[o] = TAU * ((side * t - delta) / TAU).round();
-            }
             let wrap = turn(two.turns);
+            if o == 0 || periodic_v {
+                // Periodic across too: the other loop on the face's side of
+                // A, within a turn (left of a loop walked +u is +v, of one
+                // walked +v −u), measured where it crosses A's own k, not
+                // at B, whose k differs (module docs).
+                let side = if k == 0 { 1. } else { -1. } * one.turns[k] * ss;
+                let (x, ahead) = (a.uv[k], |c: f64| {
+                    let t = (side * (c - a.uv[o])).rem_euclid(TAU);
+                    if t == 0. { TAU } else { t }
+                });
+                let m = two.vs.len();
+                let c = (0..m)
+                    .flat_map(|i| {
+                        let (p, mut q) = (two.vs[i].uv, two.vs[(i + 1) % m].uv);
+                        if i + 1 == m {
+                            q = [q[0] + wrap[0], q[1] + wrap[1]];
+                        }
+                        let (lo, hi) = (p[k].min(q[k]), p[k].max(q[k]));
+                        let n = ((lo - x) / TAU).ceil() as i64..=((hi - x) / TAU).floor() as i64;
+                        n.map(move |n| {
+                            let f = if hi > lo {
+                                (x + TAU * n as f64 - p[k]) / (q[k] - p[k])
+                            } else {
+                                0.
+                            };
+                            p[o] + f * (q[o] - p[o])
+                        })
+                    })
+                    .min_by(|&c, &e| ahead(c).total_cmp(&ahead(e)))
+                    .ok_or(route("loop:degenerate"))?;
+                to_b[o] = TAU * ((a.uv[o] + side * ahead(c) - c) / TAU).round();
+            }
             let second: Vec<Vertex> = (two.vs[j..].iter().map(|&v| shift(v, to_b, false)))
                 .chain(
                     two.vs[..j]
@@ -828,6 +1040,12 @@ fn mesh_uv(
             lp.extend(second.iter().map(|&v| shift(v, on, false)));
             lp.push(shift(b, [0.; 2], true));
             lp.extend(cut.iter().rev());
+            // An independent check: on a torus a face covers less than the
+            // whole of (u, v), 4π², and a domain a turn too large covers
+            // more (module docs).
+            if periodic_v && area(&lp).abs() >= TAU * TAU {
+                return Err(route("loop:seam-unresolved"));
+            }
             Some((lp, cut.len()))
         }
         [one] if axis(one.turns) == Some(0) => {
@@ -900,6 +1118,14 @@ fn mesh_uv(
     });
     for lp in &mut loops {
         *lp = fill_poles(lp, first[0], step[0], &mut budget)?;
+    }
+    // Before any point is triangulated: a face whose mesh certainly needs
+    // more Steiner points than are left routes (module docs).
+    let held = loops.iter().map(Vec::len).sum::<usize>() as f64;
+    if s.least_points(&loops, tol) - held > 2. * budget as f64 {
+        return Err(route("too many points"));
+    }
+    for lp in &mut loops {
         for q in lp.iter_mut() {
             q.uv = [q.uv[0] * scale[0], q.uv[1] * scale[1]];
         }
@@ -921,6 +1147,7 @@ fn mesh_uv(
         let grid: Vec<[f64; 2]> = (0..nu)
             .flat_map(|i| (0..nv).map(move |j| cell(i, j)))
             .collect();
+        let grid = clear_of(&loops, grid, h[0].min(h[1]) / 2., &mut budget)?;
         t.steiner(&grid, at, &mut budget)?;
     }
     for _ in 0..ROUNDS {
@@ -961,7 +1188,10 @@ fn mesh_uv(
     {
         return Err(route("rs-fail:deflection"));
     }
-    if m.triangles.iter().any(|&t| fold(&m, &n, &pole, t, flip)) {
+    if m.triangles
+        .iter()
+        .any(|&t| fold(&m, &n, &pole, t, flip, s.unc))
+    {
         return Err(route("rs-fail:degenerate triangle"));
     }
     m.normals(flip, |i| n[i]);

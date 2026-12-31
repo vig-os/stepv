@@ -189,7 +189,9 @@ fn cone(t: f64) -> Exact {
 /// vertices' normals within a, its points (an order-8 barycentric grid)
 /// within d of the surface, or within the exact surface's chord bound B
 /// when one of its sides is a segment of one of the face's edges; the area
-/// within `A·(1 − cos a + 3·κ·B) + d·length`.
+/// within `A·(1 − cos a) + d·length` on a developable surface and
+/// `A·((1 + κ·B)²/cos a − 1) + d·length` on one of curvature at most κ
+/// (`tests/mesh_faces.rs`'s module docs).
 #[allow(clippy::too_many_arguments)] // the fixture and what it should be
 fn check(
     g: &Graph,
@@ -366,7 +368,12 @@ fn check_within(
         once.keys().all(|e| uses.contains_key(e)),
         "a boundary segment in no triangle"
     );
-    let bound = area * (1. - a.cos() + 3. * exact.kappa * chord_bound) + d * length;
+    let rel = if exact.kappa == 0. {
+        1. - a.cos()
+    } else {
+        (1. + exact.kappa * chord_bound).powi(2) / a.cos() - 1.
+    };
+    let bound = area * rel + d * length;
     assert!(
         (total - area).abs() <= bound,
         "area {total}, exact {area}, bound {bound}"

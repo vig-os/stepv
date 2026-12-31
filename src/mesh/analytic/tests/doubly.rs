@@ -456,25 +456,58 @@ fn a_secant_triangle_on_a_sphere_routes() {
 }
 
 #[test]
-fn a_tiny_deflection_on_a_sphere_routes_before_its_grid() {
-    // At d = 1e-7 mm the band's grid needs some 1.5e7 points, past
-    // MAX_STEINER: counted against the cap before any is made. (At 1e-9 mm
-    // the triangulation of the circles' 7e4 points each, collinear in
-    // (u, v), takes minutes before the grid is reached: a hardening issue.)
+fn a_tiny_deflection_routes_before_any_point_is_triangulated() {
+    // A band of a sphere of radius 20 at d = 1e-6 mm, and one of a torus of
+    // radii 300 and 100 at 2e-6 mm: their meshes need millions of points,
+    // past MAX_STEINER,
+    // counted from their areas before the circles' tens of thousands of
+    // points go into the triangulation (which takes the time: they lie on
+    // one line in (u, v)). At d no larger than the uncertainty (1e-7 mm),
+    // no triangle passes, which routes before anything too.
+    let big = Rev { big: 0., m: 20. };
+    for (s, d, why) in [
+        (big, 1e-6, "too many points"),
+        (Rev { big: 300., m: 100. }, 2e-6, "too many points"),
+        (big, 1e-7, "deflection below uncertainty"),
+        (SPHERE, 1e-9, "deflection below uncertainty"),
+    ] {
+        let mut f = F::default();
+        let face = band(&mut f, s, [0., 0.5], &[], true);
+        let tiny = Tolerance::from_mm(d, 0.3).unwrap();
+        let g = f.graph();
+        let p = Polylines::build(&g, g.of_type("EDGE_CURVE"), 1., tiny);
+        crate::mesh::face::INSERTED.with(|n| n.set(0));
+        let m = mesh(&g, node(&g, face), &p, CTX, tiny, false);
+        assert_eq!(m.unwrap_err(), reason(why), "{d}");
+        assert_eq!(
+            crate::mesh::face::INSERTED.with(std::cell::Cell::get),
+            0,
+            "{d}"
+        );
+    }
+}
+
+#[test]
+fn a_band_within_the_cap_still_meshes() {
+    // The count is a lower bound: a band whose mesh fits is not routed.
     let mut f = F::default();
-    let sphere = SPHERE.surface(&mut f);
-    let (lo, hi) = (
-        ring(&mut f, SPHERE, 0., true),
-        ring(&mut f, SPHERE, 0.5, false),
+    let face = band(&mut f, SPHERE, [0., 0.5], &[], true);
+    let fine = Tolerance::from_mm(1e-4, 0.3).unwrap();
+    let (g, p, m) = run_with(&f, face, fine, false);
+    let m = m.unwrap();
+    check_within(
+        &g,
+        &p,
+        face,
+        &m,
+        &SPHERE.exact(),
+        [
+            SPHERE.area(TAU, [0., 0.5]),
+            SPHERE.length(TAU, 0.) + SPHERE.length(TAU, 0.5),
+            1.,
+        ],
+        fine,
     );
-    let face = f.face(&[lo, hi], sphere, true);
-    let tiny = Tolerance::from_mm(1e-7, 0.3).unwrap();
-    let start = std::time::Instant::now();
-    assert_eq!(
-        run_with(&f, face, tiny, false).2.unwrap_err(),
-        reason("too many points")
-    );
-    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
 }
 
 /// The largest distance from `s` over an order-`n` barycentric grid of the
@@ -652,10 +685,284 @@ fn a_fold_at_a_pole_is_found() {
     let n: Vec<[f64; 3]> = uv.iter().map(|&q| s.normal(q)).collect();
     let pole = [true, false, false, false];
     for flip in [false, true] {
-        assert!(fold(&m, &n, &pole, [0, 2, 1], flip) || fold(&m, &n, &pole, [0, 1, 2], flip));
+        assert!(
+            fold(&m, &n, &pole, [0, 2, 1], flip, 1e-7)
+                || fold(&m, &n, &pole, [0, 1, 2], flip, 1e-7)
+        );
     }
     // The fan triangle (pole, u = −0.02, u = 0.02), wound counter-clockwise
     // in (u, v), and as the mesh writes it when flipped.
-    assert!(!fold(&m, &n, &pole, [0, 1, 3], false));
-    assert!(!fold(&m, &n, &pole, [0, 3, 1], true));
+    assert!(!fold(&m, &n, &pole, [0, 1, 3], false, 1e-7));
+    assert!(!fold(&m, &n, &pole, [0, 3, 1], true, 1e-7));
+    // A triangle no higher than the uncertainty is a segment within it: the
+    // first fold, under an uncertainty above its height, is none.
+    let tall = |t: [u32; 3]| {
+        let [a, b, c] = t.map(|i| m.point(i as usize));
+        let x = cross(sub(b, a), sub(c, a));
+        let longest = [sub(b, a), sub(c, a), sub(c, b)]
+            .map(|e| dot(e, e).sqrt())
+            .into_iter()
+            .fold(0., f64::max);
+        dot(x, x).sqrt() / longest
+    };
+    for t in [[0, 2, 1], [0, 1, 2]] {
+        let h = tall(t);
+        assert!(
+            !fold(&m, &n, &pole, t, false, 1.01 * h) && !fold(&m, &n, &pole, t, true, 1.01 * h)
+        );
+    }
+}
+
+/// The mesh's 3-D area.
+fn mesh_area(m: &FaceMesh) -> f64 {
+    m.triangles
+        .iter()
+        .map(|t| {
+            let [a, b, c] = t.map(|i| m.point(i as usize));
+            let x = cross(sub(b, a), sub(c, a));
+            dot(x, x).sqrt() / 2.
+        })
+        .sum()
+}
+
+/// `∫ f(x, g(x)) dx` over one turn of the closed polygon `pts` (x, g), by
+/// Simpson's rule on each segment: its own interpolation, exactly.
+fn along(pts: &[[f64; 2]], f: impl Fn(f64, f64) -> f64) -> f64 {
+    let n = pts.len();
+    let mut sum = 0.;
+    for i in 0..n {
+        let (p, mut q) = (pts[i], pts[(i + 1) % n]);
+        if i + 1 == n {
+            q[0] += TAU * (p[0] - pts[0][0]).signum();
+        }
+        let at = |t: f64| f(p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1]));
+        let k = 16;
+        let h = 1. / f64::from(k);
+        let s: f64 = (0..=k)
+            .map(|j| {
+                let w = if j == 0 || j == k {
+                    1.
+                } else if j % 2 == 1 {
+                    4.
+                } else {
+                    2.
+                };
+                w * at(f64::from(j) * h)
+            })
+            .sum();
+        sum += s * h / 3. * (q[0] - p[0]);
+    }
+    sum.abs()
+}
+
+/// Thin torus bands whose two loops slope, sampled at different points, so
+/// a point of one nearest another's in k sits beside it in the other
+/// direction by more than the band is wide: around the axis (`k` = 0, the
+/// loops `v = c + s·sin u`) or around the tube (an elbow, `u = c + s·sin
+/// v`). Every start placement and both bound orders mesh, with their area.
+fn slanted_bands(k: usize) {
+    let tol = Tolerance::from_mm(0.05, 0.3).unwrap();
+    // B, a sample of the other loop nearest A in k, sits up to s·π/n =
+    // 0.052 beside A's crossing, more than the band's width w.
+    let (n, s, w, c) = (60, 1., 0.03, 0.3);
+    let at = |x: f64, y: f64| if k == 0 { [x, y] } else { [y, x] };
+    // The loops' (x, y): x along the wrap, y across it.
+    let curve = |off: f64, phase: f64| -> Vec<[f64; 2]> {
+        (0..n)
+            .map(|i| {
+                let x = TAU * (f64::from(i) + phase) / f64::from(n);
+                [x, c + off + s * x.sin()]
+            })
+            .collect()
+    };
+    let Rev { big, m } = TORUS;
+    let element = |x: f64, y: f64| {
+        let [_, v] = at(x, y);
+        if k == 0 {
+            // ∫ from 0 to v of m·(big + m·cos v) dv.
+            m * (big * v + m * v.sin())
+        } else {
+            y * m * (big + m * v.cos())
+        }
+    };
+    let mut bad = Vec::new();
+    for phase in [0.25, 0.5] {
+        let (lo, hi) = (curve(0., 0.), curve(w, phase));
+        let area = along(&hi, element) - along(&lo, element);
+        for start in 0..n {
+            for hi_first in [false, true] {
+                let mut f = F::default();
+                let rot = |l: &[[f64; 2]], up: bool| {
+                    let mut l: Vec<[f64; 2]> = l.to_vec();
+                    l.rotate_left(start as usize);
+                    if !up {
+                        l.reverse();
+                    }
+                    l.into_iter().map(|[x, y]| at(x, y)).collect::<Vec<_>>()
+                };
+                // The face is left of each: +u then −u around the axis;
+                // around the tube, −v at the lower u, +v at the upper.
+                let (lo_uv, hi_uv) = (rot(&lo, k == 0), rot(&hi, k == 1));
+                let length: f64 = [&lo_uv, &hi_uv]
+                    .iter()
+                    .flat_map(|l| {
+                        (0..l.len()).map(|i| {
+                            let (p, q) = (l[i], l[(i + 1) % l.len()]);
+                            let e = sub(TORUS.at(q[0], q[1]), TORUS.at(p[0], p[1]));
+                            dot(e, e).sqrt()
+                        })
+                    })
+                    .sum();
+                let (el, eh) = (
+                    polygon_on(&mut f, TORUS, &lo_uv),
+                    polygon_on(&mut f, TORUS, &hi_uv),
+                );
+                let (bl, bh) = (f.bound(&[(el, true)]), f.bound(&[(eh, true)]));
+                let surf = TORUS.surface(&mut f);
+                let bounds = if hi_first { [bh, bl] } else { [bl, bh] };
+                let face = f.face(&bounds, surf, true);
+                let (g, p, m) = run_with(&f, face, tol, false);
+                let slack = area
+                    * ((1. + chord_bound(1., tol.linear())).powi(2) / tol.angular().cos() - 1.)
+                    + tol.linear() * length;
+                match m {
+                    Ok(m) if (mesh_area(&m) - area).abs() <= slack => {
+                        check_within(&g, &p, face, &m, &TORUS.exact(), [area, length, 1.], tol);
+                    }
+                    Ok(m) => bad.push(format!(
+                        "phase {phase} start {start} hi first {hi_first}: area {} for {area}",
+                        mesh_area(&m)
+                    )),
+                    Err(e) => bad.push(format!("phase {phase} start {start}: {e:?}")),
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{} of {}: {bad:#?}", bad.len(), 4 * n);
+}
+
+#[test]
+fn thin_slanted_torus_bands_around_the_axis_mesh_as_bands() {
+    slanted_bands(0);
+}
+
+#[test]
+fn thin_slanted_torus_elbows_mesh_as_bands() {
+    slanted_bands(1);
+}
+
+#[test]
+fn a_full_sphere_with_its_seam_at_any_angle() {
+    // Up the seam to the north pole and back down it: about each pole a
+    // whole turn, whatever rounding leaves of the u at either side.
+    let mut bad = Vec::new();
+    for k in 0..200 {
+        let a = TAU * (f64::from(k) + 0.37) / 200. - PI;
+        let mut f = F::default();
+        let (vs, vn) = (f.vertex([0., 0., -1.]), f.vertex([0., 0., 1.]));
+        let c = SPHERE.meridian(&mut f, a);
+        let seam = f.edge(vs, vn, c);
+        let surf = SPHERE.surface(&mut f);
+        let b = f.bound(&[(seam, true), (seam, false)]);
+        let face = f.face(&[b], surf, true);
+        let coarse = Tolerance::from_mm(0.01, 0.3).unwrap();
+        match run_with(&f, face, coarse, false).2 {
+            Ok(m) if (mesh_area(&m) - 4. * PI).abs() <= 4. * PI * 0.05 => {}
+            Ok(m) => bad.push(format!("{a}: area {}", mesh_area(&m))),
+            Err(e) => bad.push(format!("{a}: {e:?}")),
+        }
+    }
+    assert!(bad.is_empty(), "{} of 200: {bad:#?}", bad.len());
+}
+
+/// The octant u ∈ [0, π/2] above the equator, its corner at the north
+/// pole a partial turn; its loop reversed and the face's `same_sense` .F.
+/// when not `same_sense`.
+fn octant(same_sense: bool) {
+    let mut f = F::default();
+    let (v0, v1, vn) = (
+        f.vertex([1., 0., 0.]),
+        f.vertex([0., 1., 0.]),
+        f.vertex([0., 0., 1.]),
+    );
+    let eq = SPHERE.parallel(&mut f, 0.);
+    let eq = f.edge(v0, v1, eq);
+    let (m0, m1) = (
+        SPHERE.meridian(&mut f, 0.),
+        SPHERE.meridian(&mut f, FRAC_PI_2),
+    );
+    let (m0, m1) = (f.edge(v0, vn, m0), f.edge(v1, vn, m1));
+    let b = if same_sense {
+        f.bound(&[(eq, true), (m1, true), (m0, false)])
+    } else {
+        f.bound(&[(m0, true), (m1, false), (eq, false)])
+    };
+    let surf = SPHERE.surface(&mut f);
+    let face = f.face(&[b], surf, same_sense);
+    let (g, p, m) = run(&f, face);
+    let out = if same_sense { 1. } else { -1. };
+    check(
+        &g,
+        &p,
+        face,
+        &m,
+        &SPHERE.exact(),
+        FRAC_PI_2,
+        PI / 2. + PI,
+        out,
+    );
+}
+
+#[test]
+fn an_octant_turns_a_quarter_about_its_pole() {
+    octant(true);
+}
+
+#[test]
+fn an_octant_against_the_sphere_s_sense() {
+    octant(false);
+}
+
+/// The hemisphere x < 0 as one loop: up the meridian u = π/2 and down
+/// u = −π/2, through both poles inside its one edge, a degree-1 B-spline;
+/// its points at the poles when `at_poles`, else every point a third of a
+/// step off them, so its segments there pass the axis.
+fn through_poles(at_poles: bool) -> (F, u32) {
+    let n = 96;
+    let off = if at_poles { 0. } else { 1. / 3. };
+    let mut uv = Vec::new();
+    for (u, dir) in [(FRAC_PI_2, 1.), (-FRAC_PI_2, -1.)] {
+        for i in 0..n {
+            let v = dir * (-FRAC_PI_2 + PI * (f64::from(i) + off) / f64::from(n));
+            uv.push([u, v]);
+        }
+    }
+    let first = uv.iter().position(|q| q[1].abs() < 0.1).unwrap();
+    uv.rotate_left(first);
+    let mut f = F::default();
+    let e = polygon_on(&mut f, SPHERE, &uv);
+    let b = f.bound(&[(e, true)]);
+    let surf = SPHERE.surface(&mut f);
+    let face = f.face(&[b], surf, true);
+    (f, face)
+}
+
+#[test]
+fn a_loop_through_both_poles_at_its_points_meshes() {
+    let (f, face) = through_poles(true);
+    let m = run(&f, face).2;
+    assert!(
+        (mesh_area(&m) - TAU).abs() <= TAU * 0.01,
+        "{}",
+        mesh_area(&m)
+    );
+    // One hemisphere: every vertex on one side of the plane x = 0.
+    let side = |s: f64| m.x.iter().all(|&x| s * x >= -1e-12);
+    assert!(side(1.) || side(-1.));
+}
+
+#[test]
+fn a_loop_through_a_pole_between_its_points_routes() {
+    let (f, face) = through_poles(false);
+    routes(&f, face, "loop:through pole");
 }

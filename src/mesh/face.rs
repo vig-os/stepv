@@ -332,9 +332,18 @@ pub(super) fn triangulate(loops: &[Vec<Vertex>], same_sense: bool) -> Result<Tri
     Ok(t)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The points this thread has inserted into a triangulation: the
+    /// tests' measure of the work a routed face did before routing.
+    pub(super) static INSERTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Tri {
     /// Inserts `uv` as a vertex, ours or one already there.
     fn insert(&mut self, uv: [f64; 2]) -> Result<FixedVertexHandle, Route> {
+        #[cfg(test)]
+        INSERTED.with(|n| n.set(n.get() + 1));
         let h = self
             .cdt
             .insert(spade::mitigate_underflow(Point2::new(uv[0], uv[1])))

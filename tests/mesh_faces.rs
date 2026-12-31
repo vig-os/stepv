@@ -11,10 +11,15 @@
 //! curved edges (length L) and their curves, plus the vertex gaps below.
 //!
 //! **Spheres and tori.** Their triangles lie within the chord bound B of
-//! the surface (ADR §2.6), on either side of it on a torus' inner half, so
-//! the projection's Jacobian is also within `(1 ± κ·B)²` of the flat
-//! one, κ the largest curvature: `A·(1 − cos a + 3·κ·B)` (for κ·B ≤ 0.1),
-//! plus `d·L` and the vertex gaps.
+//! the surface (ADR §2.6), on either side of it on a torus' inner half. A
+//! flat element at distance δ from the surface, its normal within θ of the
+//! surface's, covers `(1 + δ·κ₁)·(1 + δ·κ₂)/cos θ` of area per unit of the
+//! surface's, κ₁ and κ₂ its principal curvatures; with |δ| ≤ B, θ ≤ a and
+//! κ the largest |κ_i|, that lies in `[(1 − κ·B)², (1 + κ·B)²/cos a]`. So
+//! the mesh area is the exact face's within `A·((1 + κ·B)²/cos a − 1)`, plus
+//! `d·L` and the vertex gaps. That holds while κ·B < 1, where the mesh
+//! projects onto the surface one to one; a face at κ·B ≥ 1 is listed by
+//! name and not compared, never passed.
 //!
 //! **The exact boundary.** The mesh is bounded by chords of the edge
 //! polylines, OCCT's area by the exact curves. So the mesh area is compared
@@ -98,6 +103,9 @@ struct Tally {
     inconsistent: usize,
     failing: Vec<String>,
     not_compared: Vec<String>,
+    /// Sphere and torus faces whose `κ·B` is at least 1, where the slack is
+    /// no longer a bound: listed, not compared.
+    beyond: Vec<String>,
 }
 
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
@@ -329,8 +337,8 @@ fn vertex_gaps(g: &Graph, edge: Node, s: f64) -> Option<[(Node, f64); 2]> {
 struct Measured {
     /// The mesh area, plus on a plane the exact chord-to-curve areas.
     area: f64,
-    /// The relative slack: 1e-6, plus 1 − cos a on a curved surface, plus
-    /// 3·κ·B on a sphere or torus.
+    /// The relative slack: 1e-6, plus 1 − cos a on a cylinder or cone, and
+    /// `(1 + κ·B)²/cos a − 1` on a sphere or torus (module docs).
     rel: f64,
     /// How far the exact area can be from `area`: B-spline chords, and
     /// vertices off their curves.
@@ -420,7 +428,10 @@ fn measure(
     let rel = match k {
         Kind::Plane => 1e-6,
         Kind::Analytic => 1e-6 + (1. - a.cos()),
-        Kind::Doubly => 1e-6 + (1. - a.cos()) + 3. * curvature_bound(g, face, s, d)?,
+        Kind::Doubly => {
+            let kb = curvature_bound(g, face, s, d)?;
+            1e-6 + (1. + kb).powi(2) / a.cos() - 1.
+        }
     };
     Some(Measured {
         area: area(m) + exact,
@@ -543,6 +554,14 @@ impl Rust<'_> {
         // exact face, and Rust should route it (#207).
         if m.gap > self.ctx.uncertainty {
             all.inconsistent += 1;
+            return None;
+        }
+        // The slack holds while κ·B < 1 (module docs): a face past it is
+        // listed, never passed.
+        if k == Kind::Doubly
+            && curvature_bound(self.g, f, s, self.tol.linear()).is_none_or(|kb| kb >= 1.)
+        {
+            all.beyond.push(format!("{here} face #{id}"));
             return None;
         }
         Some(m)
@@ -743,7 +762,7 @@ fn run(files: &[PathBuf]) -> [Tally; 3] {
             "mesh faces, {name}: {} matched exactly, {} within their bound (worst {:.2e} \
              relative); {} routed {:?}; {} with a vertex off its curve beyond the uncertainty, \
              not compared (#207); {} under a floored uncertainty (uncertainty:floored, #210); \
-             {} failing; {} normals opposite to OCCT's",
+             {} with κ·B ≥ 1, not compared {:?}; {} failing; {} normals opposite to OCCT's",
             t.exact,
             t.bounded,
             t.worst,
@@ -751,6 +770,8 @@ fn run(files: &[PathBuf]) -> [Tally; 3] {
             t.routed,
             t.inconsistent,
             t.floored,
+            t.beyond.len(),
+            t.beyond,
             t.failing.len(),
             t.opposite,
         );

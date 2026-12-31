@@ -678,9 +678,29 @@ pub fn query(g: &Graph, s: &Structure, b: &Bounds, filter: &str, limit: Limit)
   - **Ultimaker (`--release`, one thread; before the fix round):** 16,784 of 17,062 planar faces and 11,659 of 13,083 cylinder
     and cone faces mesh in Rust (81.6% of its 34,840 faces): 574,206 triangles, edges and faces in 1.45 s.
 - **M3b's realised sphere and torus faces** (#212), in `src/mesh/analytic.rs`. The rules are under
-  "Faces in scope" below. The golden adds `3·κ·B` to the cylinder's bound (κ the largest curvature,
-  `tests/mesh_faces.rs`).
-  - **nist-pmi and occt-import-js (CI):** CI_NUMBERS
+  "Faces in scope" below. The golden's slack on them is `A·((1 + κ·B)²/cos a − 1) + d·L` plus the
+  vertex gaps (κ the largest curvature): a flat element within B of the surface and within a of its
+  normal covers between `(1 − κ·B)²` and `(1 + κ·B)²/cos a` of the surface's area. It holds while
+  κ·B < 1; a face past that is listed and not compared (`tests/mesh_faces.rs`).
+  - **nist-pmi and occt-import-js (round 2's code, macOS; the Kernel job's counts):** 716 sphere and
+    torus faces: 597 within their bound (worst 6.93e-2 relative); 64 meshed but not compared, their
+    κ·B ≥ 1 (spheres and tori of a few mm at the files' d); 54 routed (`rs-fail:degenerate triangle`
+    33, #227; `loop:self-touching` 9, `loop:degenerate` 7, `curve:off-surface` 3, `rs-fail:cdt-touching`
+    1, an edge 1); 1 failing: `HEAD_BACK.stp` #314, a quarter lune of a 60 mm sphere through both poles
+    (10,775 mm²), which OCCT reads as the rest of its sphere (34,439 mm²). The same file's inner sphere
+    is two such lunes in both, and OCCT's outer faces would cover more than the sphere: an OCCT misread,
+    left failing for the owner's decision. Planar (2,545 exact, 243 bounded, 6 routed) and cylinder
+    and cone faces (4,765 within, 49 routed) are M3a's counts unchanged. 8,215 of the 9,009 faces
+    compared mesh in Rust (91.2%; 83.8% before M3b).
+  - **Round 2 (review of round 1):** on a torus, B's side is measured where the other loop crosses A's
+    own k: at B, a sample whose k differs, a slanted thin band's offset exceeded its width, and the
+    face meshed as the whole torus (54 of 480 modelled placements); the cut domain's (u, v) area under
+    4π² now checks it independently. Grid points keep half a step from the boundary, since a point
+    nearer a chord than the chord strays from its (u, v) image folds; a triangle no higher than the
+    uncertainty is never a fold. A face whose mesh certainly needs more points than the cap routes
+    before its triangulation, counted from its area (a sphere band at 1e-6 mm took 21 s of
+    triangulating its circles' collinear (u, v) points first, #224, #228), and one whose uncertainty
+    is at least d routes at once. A turn about a pole within rounding of none is a whole turn.
   - **ABC and Ultimaker: not yet measured for M3b**, and M3a's numbers above, measured before its
     review rounds, still stand to be replaced. Both need a local release build, which the host's
     build volume had no room for (the receipt's `BLOCKED: disk`).
@@ -688,10 +708,18 @@ pub fn query(g: &Graph, s: &Structure, b: &Bounds, filter: &str, limit: Limit)
     surface in any file, and no loop that wraps both ways. ABC (300 files): 3,872 torus faces, 2,847
     of them one non-wrapping loop, 707 a band around the axis, 106 an elbow around the tube; 1,256
     sphere faces, 783 of them with a loop through a pole. Ultimaker: 829 torus and 356 sphere faces.
-  - **Routed by design, for the owner (design questions):** a full sphere bounded by a `VERTEX_LOOP`
-    at each pole (ABC 29, 38 with holes; `loop:pole`); a torus `VERTEX_LOOP` at a regular point (ABC:
-    6 faces bounded by nothing else, 192 beside edge loops; `loop:pole`); 21 spindle tori in ABC and
-    7 in Ultimaker (`surface:degenerate torus`).
+  - **Routed for the MVP (architect decision, 2026-12-31), Rust coverage in #225:** a full sphere
+    bounded by a `VERTEX_LOOP` at each pole (ABC 29, 38 with holes; `loop:pole`); a torus
+    `VERTEX_LOOP` at a regular point (ABC: 6 faces bounded by nothing else, 192 beside edge loops;
+    `loop:pole`). Also routed: 21 spindle tori in ABC and 7 in Ultimaker (`surface:degenerate
+    torus`).
+  - **Loops through a pole inside an edge (round 2):** a great circle through a pole, flattened, has
+    a point at the pole or a segment past it, where u jumps by π. A point within the uncertainty of the
+    pole crosses it as any pole vertex does; a segment within the uncertainty of the axis routes
+    `loop:through pole`, so rounding never picks the side. Edges through a pole not at a vertex (an
+    upper bound on what routes, since some have a point there): ABC 48 of 1,256 sphere faces,
+    Ultimaker 14 of 356, nist-pmi and occt-import-js 1 of 349. Meshing them needs a pole point on the
+    edge's shared polyline (M1): #226.
 - **G6b's realised replacement** (#139):
   - No placeholder outlives `Done`. `Placeholders::replace(delivered)` drops each leaf the kernel
     meshed, then `Placeholders::done` drops the rest and counts them: "N without geometry". The
