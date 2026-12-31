@@ -32,8 +32,9 @@
 //! face along curved edges) is then meshed again, at the largest d/2ⁿ that
 //! its radius, area and edges predict brings the slack under 0.4 of it;
 //! on a sphere or torus, where Rust meshes only above the uncertainty,
-//! else at the largest d above it so predicted, else at the smallest d
-//! above it if predicted under half there. It must fit there too. One for which
+//! else at the largest d above it so predicted, or, where even the
+//! smallest is predicted past 0.4 but under a half, under halfway from
+//! there to a half. It must fit there too. One for which
 //! no d tried is predicted to decide, or whose finer mesh routes or still
 //! misses the half, is listed by name with its reason, never passed. The
 //! area a slack is taken against is always OCCT's, never the mesh's own:
@@ -655,8 +656,9 @@ impl Rust<'_> {
     /// from the face's radius (its κ·B), its curved edges' length and `x`,
     /// is under 0.4 of `x`; on a sphere or torus, where Rust meshes only
     /// above the uncertainty (it routes a d no larger), else at the largest
-    /// d above it predicted under 0.4, else at the smallest d above it if
-    /// predicted under half. That mesh must fit too. `finer` keeps the finer
+    /// d above it predicted under 0.4, or, where even the smallest is
+    /// predicted past that but under a half, under halfway from there to a
+    /// half. That mesh must fit too. `finer` keeps the finer
     /// meshes by d, for the next candidate `x`. No verdict depends on `m`'s
     /// area but through `|m.area − x|`: its slack comes from the file.
     fn against(
@@ -691,26 +693,28 @@ impl Rust<'_> {
             0.
         };
         // Past the halvings, on a sphere or torus: the largest d above the
-        // floor predicted under 0.4, by bisection, else the smallest d if
-        // predicted under half at all (no finer d is left to fall back on).
-        let below = |l: f64, q: f64| Tolerance::from_mm(l, a).filter(|&t| predicted(t) < q * x);
-        let lowest = floor.next_up();
-        let last = if floor > 0. && below(lowest, 0.4).is_some() {
-            let (mut lo, mut hi) = (lowest, d);
+        // floor predicted under 0.4 of `x`, by bisection; where even the
+        // smallest d is predicted past that, under halfway from its
+        // prediction to a half (just above the uncertainty no torus
+        // triangle passes, so the margin keeps d off it too).
+        let lowest = Tolerance::from_mm(floor.next_up(), a).map(|t| predicted(t) / x);
+        let goal = match lowest {
+            Some(p) if floor > 0. && p < 0.5 => Some(f64::max(0.4, (p + 0.5) / 2.)),
+            _ => None,
+        };
+        let last = goal.and_then(|q| {
+            let below = |l: f64| Tolerance::from_mm(l, a).filter(|&t| predicted(t) < q * x);
+            let (mut lo, mut hi) = (floor.next_up(), d);
             for _ in 0..64 {
                 let mid = 0.5 * (lo + hi);
-                if below(mid, 0.4).is_some() {
+                if below(mid).is_some() {
                     lo = mid;
                 } else {
                     hi = mid;
                 }
             }
-            below(lo, 0.4)
-        } else if floor > 0. {
-            below(lowest, 0.5)
-        } else {
-            None
-        };
+            below(lo)
+        });
         let Some(t) = (1..=24)
             .filter_map(|n| Tolerance::from_mm(d / f64::from(1u32 << n), a))
             .take_while(|t| t.linear() > floor)
@@ -719,7 +723,7 @@ impl Rust<'_> {
         else {
             return Verdict::Undecided(format!(
                 "slack {:.3} of OCCT's {x} at d = {d}, its vertex gaps {:.3}, no d down to \
-                 {floor} predicted under 0.4, nor {floor} under 0.5",
+                 {floor} predicted under a half",
                 m.slack(x) / x,
                 m.gaps / x
             ));
