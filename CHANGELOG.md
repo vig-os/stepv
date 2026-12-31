@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The Rust mesher, M3b: sphere and torus faces** ([#212](https://github.com/vig-os/stepv/issues/212), ADR-0001 §2.6):
+  - `stepv::mesh::analytic::mesh` also meshes `SPHERICAL_SURFACE` and `TOROIDAL_SURFACE` faces:
+    closed-form inversion, the sphere's poles as pole lines, a torus periodic in u and v (seam edges and
+    the virtual seam in either direction, holes moved into the domain's branch in both), a Steiner grid
+    at the circle step of each curved direction, centred in the domain, then centroid refinement
+  - Interior triangles are held to d and triangles on a boundary chord to the proven chord bound
+    `R − √(R² − (4/3)·(2Rd − d²))` ≈ 4/3·d, checked against an exact deviation bound on the sphere and
+    a proven one on the torus; folds route `rs-fail:degenerate triangle`
+  - Spindle and `DEGENERATE_TOROIDAL_SURFACE` tori route `surface:degenerate torus`; a torus loop
+    around the tube alone, loops wrapping both ways and `VERTEX_LOOP`s that are no pole route
+  - The golden (`tests/mesh_faces.rs`) compares sphere and torus faces with OCCT's areas too
 - **The Rust mesher, M3a: cylinder and cone faces** ([#145](https://github.com/vig-os/stepv/issues/145), ADR-0001 §2.6):
   - `stepv::mesh::analytic::mesh` meshes an `ADVANCED_FACE` on a `CYLINDRICAL_SURFACE` or
     `CONICAL_SURFACE`: closed-form (u, v) inversion after the on-surface check, u unwrapped along each

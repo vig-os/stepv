@@ -1,14 +1,20 @@
-//! `mesh::plane` (ADR-0001 §2.6, M2) and `mesh::analytic` (M3a) against
-//! OCCT, the golden reference: every planar face's Rust mesh area equals the
-//! kernel's `--topology` face area (`BRepGProp` on the exact face) within
-//! 1e-6 relative, and every cylinder's and cone's within the deflection's
-//! bound.
+//! `mesh::plane` (ADR-0001 §2.6, M2) and `mesh::analytic` (M3a, M3b)
+//! against OCCT, the golden reference: every planar face's Rust mesh area
+//! equals the kernel's `--topology` face area (`BRepGProp` on the exact
+//! face) within 1e-6 relative, and every cylinder's, cone's, sphere's and
+//! torus' within the deflection's bound.
 //!
 //! **Cylinders and cones.** Their mesh is inscribed, its triangles' normals
 //! within a of the surface's, so it projects onto the surface with a
 //! Jacobian of at least cos a: its area is the exact face's within
 //! `A·(1 − cos a)`, plus `d·L` for the strip between the chords of its
 //! curved edges (length L) and their curves, plus the vertex gaps below.
+//!
+//! **Spheres and tori.** Their triangles lie within the chord bound B of
+//! the surface (ADR §2.6), on either side of it on a torus' inner half, so
+//! the projection's Jacobian is also within `(1 ± κ·B)²` of the flat
+//! one, κ the largest curvature: `A·(1 − cos a + 3·κ·B)` (for κ·B ≤ 0.1),
+//! plus `d·L` and the vertex gaps.
 //!
 //! **The exact boundary.** The mesh is bounded by chords of the edge
 //! polylines, OCCT's area by the exact curves. So the mesh area is compared
@@ -114,12 +120,16 @@ fn norm(a: [f64; 3]) -> f64 {
     dot(a, a).sqrt()
 }
 
-/// What the golden compares: faces on planes, and on cylinders or cones.
+/// What the golden compares: faces on planes, on cylinders or cones, and
+/// on spheres or tori.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
     Plane = 0,
     Analytic = 1,
+    Doubly = 2,
 }
+
+const KINDS: [Kind; 3] = [Kind::Plane, Kind::Analytic, Kind::Doubly];
 
 /// `face`'s [`Kind`], if it is an `ADVANCED_FACE` of one.
 fn kind(g: &Graph, face: Node) -> Option<Kind> {
@@ -131,9 +141,38 @@ fn kind(g: &Graph, face: Node) -> Option<Kind> {
         Some(Kind::Plane)
     } else if g.is_a(s, "CYLINDRICAL_SURFACE") || g.is_a(s, "CONICAL_SURFACE") {
         Some(Kind::Analytic)
+    } else if [
+        "SPHERICAL_SURFACE",
+        "TOROIDAL_SURFACE",
+        "DEGENERATE_TOROIDAL_SURFACE",
+    ]
+    .iter()
+    .any(|t| g.is_a(s, t))
+    {
+        Some(Kind::Doubly)
     } else {
         None
     }
+}
+
+/// A sphere's or torus' `κ·B`: its largest curvature κ (1/r; 1/min(m, r − m))
+/// times its chord bound B at `d` (ADR §2.6), at `s` mm per unit; `None`
+/// for a degenerate torus, which Rust routes.
+fn curvature_bound(g: &Graph, face: Node, s: f64, d: f64) -> Option<f64> {
+    let surf = g.args(face).ok().and_then(|a| at(a.get(2)))?;
+    let a = g.args(surf).ok()?;
+    let r = real(a.get(2))? * s;
+    let rb = if g.is_a(surf, "SPHERICAL_SURFACE") {
+        r
+    } else {
+        let m = real(a.get(3))? * s;
+        m.min(r - m)
+    };
+    if rb.is_nan() || rb <= 0. {
+        return None;
+    }
+    let b = (rb - (rb * rb - 4. / 3. * (2. * rb * d - d * d)).max(0.).sqrt()).max(d);
+    Some(b / rb)
 }
 
 /// An OCCT face's [`Kind`].
@@ -141,6 +180,7 @@ fn occt_kind(f: &topology::Face) -> Option<Kind> {
     match f.surface {
         Surface::Plane { .. } => Some(Kind::Plane),
         Surface::Cylinder { .. } | Surface::Cone { .. } => Some(Kind::Analytic),
+        Surface::Sphere { .. } | Surface::Torus { .. } => Some(Kind::Doubly),
         _ => None,
     }
 }
@@ -289,7 +329,8 @@ fn vertex_gaps(g: &Graph, edge: Node, s: f64) -> Option<[(Node, f64); 2]> {
 struct Measured {
     /// The mesh area, plus on a plane the exact chord-to-curve areas.
     area: f64,
-    /// The relative slack: 1e-6, plus 1 − cos a on a cylinder or cone.
+    /// The relative slack: 1e-6, plus 1 − cos a on a curved surface, plus
+    /// 3·κ·B on a sphere or torus.
     rel: f64,
     /// How far the exact area can be from `area`: B-spline chords, and
     /// vertices off their curves.
@@ -347,7 +388,7 @@ fn measure(
             for w in pts.windows(2) {
                 let (u, v) = (w[0], w[1]);
                 match curve {
-                    _ if k == Kind::Analytic => {
+                    _ if k != Kind::Plane => {
                         if !g.is_a(basis, "LINE") {
                             bound += d * norm(sub(v, u));
                         }
@@ -376,13 +417,14 @@ fn measure(
             }
         }
     }
+    let rel = match k {
+        Kind::Plane => 1e-6,
+        Kind::Analytic => 1e-6 + (1. - a.cos()),
+        Kind::Doubly => 1e-6 + (1. - a.cos()) + 3. * curvature_bound(g, face, s, d)?,
+    };
     Some(Measured {
         area: area(m) + exact,
-        rel: if k == Kind::Plane {
-            1e-6
-        } else {
-            1e-6 + (1. - a.cos())
-        },
+        rel,
         bound,
         normal: n,
         gap: gaps.values().fold(0., |a, &b| f64::max(a, b)),
@@ -398,7 +440,8 @@ impl Measured {
 
     /// Counts a match: exact when its bound is under a tenth of the gate's
     /// 1e-6 (rounding in the file's vertices); a cylinder's or cone's is
-    /// always within its bound, the worst relative difference recorded.
+    /// always within its bound, the worst relative difference recorded; so
+    /// is a sphere's or torus'.
     fn tally(&self, occt: f64, all: &mut Tally) {
         if self.rel > 1e-6 {
             all.bounded += 1;
@@ -474,7 +517,9 @@ impl Rust<'_> {
         all.floored += usize::from(self.ctx.floored);
         let mesh = match k {
             Kind::Plane => plane::mesh(self.g, f, &self.polylines, self.ctx, false),
-            Kind::Analytic => analytic::mesh(self.g, f, &self.polylines, self.ctx, self.tol, false),
+            Kind::Analytic | Kind::Doubly => {
+                analytic::mesh(self.g, f, &self.polylines, self.ctx, self.tol, false)
+            }
         };
         let mesh = match mesh {
             Ok(m) => m,
@@ -507,8 +552,8 @@ impl Rust<'_> {
     /// position fails: each Rust area must fit an OCCT plane face's, each
     /// OCCT face used once, the tightest bounds matched first so a loose one
     /// can't take another face's partner.
-    fn by_value(&self, faces: &[Node], occt: &[&topology::Face], here: &str, all: &mut [Tally; 2]) {
-        for k in [Kind::Plane, Kind::Analytic] {
+    fn by_value(&self, faces: &[Node], occt: &[&topology::Face], here: &str, all: &mut [Tally; 3]) {
+        for k in KINDS {
             self.by_value_of(k, faces, occt, here, &mut all[k as usize]);
         }
     }
@@ -552,7 +597,7 @@ impl Rust<'_> {
     }
 }
 
-fn check(input: &Path, all: &mut [Tally; 2]) -> Result<(), String> {
+fn check(input: &Path, all: &mut [Tally; 3]) -> Result<(), String> {
     let g = Graph::open(input).map_err(|e| format!("graph: {e}"))?;
     let s = graph::structure(&g).map_err(|e| format!("structure: {e}"))?;
     let b = graph::bounds(&g, &s);
@@ -666,8 +711,8 @@ fn check(input: &Path, all: &mut [Tally; 2]) -> Result<(), String> {
     Ok(())
 }
 
-fn run(files: &[PathBuf]) -> [Tally; 2] {
-    let mut all = [Tally::default(), Tally::default()];
+fn run(files: &[PathBuf]) -> [Tally; 3] {
+    let mut all = [Tally::default(), Tally::default(), Tally::default()];
     for f in files {
         let stem = f.file_stem().unwrap_or_default();
         // The multi-file assemblies' top files: their parts live in other files.
@@ -686,11 +731,14 @@ fn run(files: &[PathBuf]) -> [Tally; 2] {
         t.products,
         t.external,
         t.faces,
-        all[0].by_value + all[1].by_value,
+        all.iter().map(|t| t.by_value).sum::<usize>(),
         t.unjoined,
         t.not_compared.len()
     );
-    for (name, t) in ["planar", "cylinder and cone"].iter().zip(&all) {
+    for (name, t) in ["planar", "cylinder and cone", "sphere and torus"]
+        .iter()
+        .zip(&all)
+    {
         eprintln!(
             "mesh faces, {name}: {} matched exactly, {} within their bound (worst {:.2e} \
              relative); {} routed {:?}; {} with a vertex off its curve beyond the uncertainty, \
@@ -735,6 +783,27 @@ fn shaft() -> PathBuf {
     let faces = f.shaft([0.; 3], 2., 10., false);
     let item = f.item(&faces, false);
     part_file("shaft.step", 1e-7, &item, &f.out)
+}
+
+/// A sphere's band, radius 2 from z = −1 to 1.5, and a torus' band, radii 5
+/// and 1 from v = −π/3 to π/3: each bounded by two circles and no seam edge
+/// (ABC's form), a surface model of two faces.
+fn belts() -> PathBuf {
+    let mut f = F::new();
+    let a = f.ax([0.; 3]);
+    let sphere = f.add(&format!("SPHERICAL_SURFACE('',#{a},2.)"));
+    let ring = |f: &mut F, z: f64, r: f64, up: bool| f.circle_bound([0., 0., z], r, up);
+    let lo = ring(&mut f, -1., 3f64.sqrt(), true);
+    let hi = ring(&mut f, 1.5, 1.75f64.sqrt(), false);
+    let ball = f.face(&[lo, hi], sphere);
+    let a = f.ax([20., 0., 0.]);
+    let torus = f.add(&format!("TOROIDAL_SURFACE('',#{a},5.,1.)"));
+    let (z, r) = (std::f64::consts::FRAC_PI_3.sin(), 5.5);
+    let lo = f.circle_bound([20., 0., -z], r, true);
+    let hi = f.circle_bound([20., 0., z], r, false);
+    let donut = f.face(&[lo, hi], torus);
+    let item = f.item(&[ball, donut], false);
+    part_file("belts.step", 1e-7, &item, &f.out)
 }
 
 /// A 20 × 12 mm plate with 3 × 2 circular holes of radius 1.5: lines
@@ -798,12 +867,17 @@ fn tests_data_faces_match_occts_areas() {
     .to_vec();
     files.push(perforated_plate());
     files.push(shaft());
+    files.push(belts());
     let all = run(&files);
     assert!(
         all[0].exact >= 2,
         "the plate and tests/data's planes compare"
     );
     assert!(all[1].bounded >= 1, "the shaft's band compares");
+    assert!(
+        all[2].bounded >= 2,
+        "the sphere's and the torus' bands compare"
+    );
 }
 
 #[test]
@@ -811,6 +885,7 @@ fn corpus_faces_match_occts_areas() {
     if let Some(files) = corpus_files("mesh_faces") {
         let all = run(&files);
         assert!(all[1].bounded > 0, "no cylinder or cone compared");
+        assert!(all[2].bounded > 0, "no sphere or torus compared");
     }
 }
 
@@ -918,7 +993,7 @@ fn a_files_faces_mesh_in_rust_timed() {
     let tol = Tolerance::new(Deflection::PREVIEW, diag).unwrap();
     let read = t.elapsed();
     let t = Instant::now();
-    let (mut all, mut meshed, mut triangles) = ([0usize; 2], [0usize; 2], 0);
+    let (mut all, mut meshed, mut triangles) = ([0usize; 3], [0usize; 3], 0);
     let mut routed: BTreeMap<String, usize> = BTreeMap::new();
     let mut faces = 0;
     let colors = graph::colors(&g);
@@ -942,7 +1017,7 @@ fn a_files_faces_mesh_in_rust_timed() {
             all[k as usize] += 1;
             let m = match k {
                 Kind::Plane => plane::mesh(&g, f, &p, ctx, false),
-                Kind::Analytic => analytic::mesh(&g, f, &p, ctx, tol, false),
+                Kind::Analytic | Kind::Doubly => analytic::mesh(&g, f, &p, ctx, tol, false),
             };
             match m {
                 Ok(m) => {
@@ -955,14 +1030,16 @@ fn a_files_faces_mesh_in_rust_timed() {
     }
     let meshing = t.elapsed();
     eprintln!(
-        "mesh_faces timing: {faces} faces; planar {}/{} and cylinder or cone {}/{} meshed in Rust \
-         ({:.1}% of all faces), {triangles} triangles, routed {routed:?}; read + structure + \
-         boxes {:.2} s, edges + faces {:.2} s",
+        "mesh_faces timing: {faces} faces; planar {}/{}, cylinder or cone {}/{} and sphere or \
+         torus {}/{} meshed in Rust ({:.1}% of all faces), {triangles} triangles, routed \
+         {routed:?}; read + structure + boxes {:.2} s, edges + faces {:.2} s",
         meshed[0],
         all[0],
         meshed[1],
         all[1],
-        100. * (meshed[0] + meshed[1]) as f64 / faces.max(1) as f64,
+        meshed[2],
+        all[2],
+        100. * meshed.iter().sum::<usize>() as f64 / faces.max(1) as f64,
         read.as_secs_f64(),
         meshing.as_secs_f64()
     );

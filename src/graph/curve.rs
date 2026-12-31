@@ -345,8 +345,7 @@ pub(crate) fn plane(g: &Graph, p: Node, s: f64) -> Result<[[f64; 3]; 4], Reason>
     Ok([col(3), col(0), col(1), col(2)])
 }
 
-/// A developable elementary surface's shape (ISO 10303-42 §4.4), in its
-/// frame.
+/// An elementary curved surface's shape (ISO 10303-42 §4.4), in its frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Elementary {
     /// `CYLINDRICAL_SURFACE`: radius r.
@@ -354,44 +353,63 @@ pub(crate) enum Elementary {
     /// `CONICAL_SURFACE`: radius r at the frame's origin, this semi-angle in
     /// radians, in (0, π/2).
     Cone(f64),
+    /// `SPHERICAL_SURFACE`: radius r.
+    Sphere,
+    /// `TOROIDAL_SURFACE`: major radius r, this minor radius, in (0, r).
+    Torus(f64),
 }
 
-/// A `CYLINDRICAL_SURFACE` or `CONICAL_SURFACE` at `s` mm and `rad`
-/// radians per unit: its origin and unit axes x, y, z, its radius r (> 0, or
-/// ≥ 0 on a cone), and its shape, all finite. Any other surface is routed
-/// by its type (`surface:SPHERICAL_SURFACE`, M3b).
+/// A `CYLINDRICAL_SURFACE`, `CONICAL_SURFACE`, `SPHERICAL_SURFACE` or
+/// `TOROIDAL_SURFACE` at `s` mm and `rad` radians per unit: its origin and
+/// unit axes x, y, z, its radius r (> 0, or ≥ 0 on a cone), and its shape,
+/// all finite. A torus whose minor radius is not below its major one (a
+/// spindle or horn torus, which has poles on its axis) and a
+/// `DEGENERATE_TOROIDAL_SURFACE` are routed (`surface:degenerate torus`).
 pub(crate) fn elementary(
     g: &Graph,
     n: Node,
     s: f64,
     rad: f64,
 ) -> Result<([[f64; 3]; 4], f64, Elementary), Reason> {
-    let cone = g.is_a(n, "CONICAL_SURFACE");
-    if !cone && !g.is_a(n, "CYLINDRICAL_SURFACE") {
-        return Err(if g.is_a(n, "SPHERICAL_SURFACE") {
-            Reason("surface:SPHERICAL_SURFACE")
-        } else if g.is_a(n, "TOROIDAL_SURFACE") {
-            Reason("surface:TOROIDAL_SURFACE")
-        } else {
-            Reason("surface:not analytic")
-        });
+    let kind = |t: &str| g.is_a(n, t);
+    if kind("DEGENERATE_TOROIDAL_SURFACE") {
+        return Err(Reason("surface:degenerate torus"));
     }
+    let shape = [
+        "CYLINDRICAL_SURFACE",
+        "CONICAL_SURFACE",
+        "SPHERICAL_SURFACE",
+        "TOROIDAL_SURFACE",
+    ]
+    .into_iter()
+    .position(kind)
+    .ok_or(Reason("surface:not analytic"))?;
     let bad = Reason("malformed surface");
     let a = g.args(n).map_err(|_| bad)?;
     let f = refers(&a, 1).and_then(|p| frame(g, p, s).ok()).ok_or(bad)?;
     let r = num(a.get(2)).map(|r| r * s).ok_or(bad)?;
-    let shape = if cone {
-        let t = num(a.get(3)).ok_or(bad)? * rad;
-        if !(t > 0. && t < std::f64::consts::FRAC_PI_2) {
-            return Err(Reason("surface:degenerate cone"));
+    let second = num(a.get(3)).ok_or(bad);
+    let shape = match shape {
+        0 => Elementary::Cylinder,
+        1 => {
+            let t = second? * rad;
+            if !(t > 0. && t < std::f64::consts::FRAC_PI_2) {
+                return Err(Reason("surface:degenerate cone"));
+            }
+            Elementary::Cone(t)
         }
-        Elementary::Cone(t)
-    } else {
-        Elementary::Cylinder
+        2 => Elementary::Sphere,
+        _ => {
+            let m = second? * s;
+            if !(m > 0. && m < r) {
+                return Err(Reason("surface:degenerate torus"));
+            }
+            Elementary::Torus(m)
+        }
     };
     let ok = f.iter().all(|v| v.is_finite()) && r.is_finite();
-    // A cone may have radius 0 at its origin (its apex); a cylinder can't.
-    if !ok || r < 0. || (r == 0. && !cone) {
+    // A cone may have radius 0 at its origin (its apex); the rest can't.
+    if !ok || r < 0. || (r == 0. && !matches!(shape, Elementary::Cone(_))) {
         return Err(Reason("surface:degenerate radius"));
     }
     let col = |k: usize| [f[k], f[4 + k], f[8 + k]];

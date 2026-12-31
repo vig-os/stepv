@@ -45,6 +45,7 @@
 //! its surface within the context's length uncertainty, at least
 //! [`FLOOR_MM`]: see [`Context::new`].
 
+use std::collections::HashSet;
 use std::fmt;
 
 use spade::handles::FixedVertexHandle;
@@ -172,7 +173,7 @@ impl FaceMesh {
         [self.nx[i], self.ny[i], self.nz[i]]
     }
 
-    fn push(&mut self, p: [f64; 3]) {
+    pub(super) fn push(&mut self, p: [f64; 3]) {
         self.x.push(p[0]);
         self.y.push(p[1]);
         self.z.push(p[2]);
@@ -222,6 +223,9 @@ pub(super) struct Tri {
     /// Per vertex of ours, its (u, v) and whether it is a pole's end.
     pub uv: Vec<[f64; 2]>,
     pole: Vec<bool>,
+    /// The virtual seams' segments, as pairs of spade vertex indices, the
+    /// smaller first: every other constraint is a boundary chord.
+    seams: HashSet<(usize, usize)>,
 }
 
 /// Triangulates `loops` (module docs), whose face lies left of each when
@@ -234,6 +238,7 @@ pub(super) fn triangulate(loops: &[Vec<Vertex>], same_sense: bool) -> Result<Tri
         mesh: FaceMesh::default(),
         uv: Vec::new(),
         pole: Vec::new(),
+        seams: HashSet::new(),
     };
     // Per vertex of ours, its loop.
     let mut owner = Vec::<usize>::new();
@@ -292,6 +297,10 @@ pub(super) fn triangulate(loops: &[Vec<Vertex>], same_sense: bool) -> Result<Tri
         .filter(|s| !s.2)
         .chain(segments().filter(|s| s.2));
     for (a, b, cut) in ordered {
+        if cut {
+            let (i, j) = (a.index(), b.index());
+            t.seams.insert((i.min(j), i.max(j)));
+        }
         let fail = |r: &'static str| Err(route(if cut { "loop:seam-crosses" } else { r }));
         if t.cdt.exists_constraint(a, b) {
             return fail("rs-fail:loops-overlap");
@@ -401,6 +410,16 @@ impl Tri {
     /// The triangles inside the face, counter-clockwise in (u, v), a pole's
     /// degenerate ones left out.
     pub(super) fn triangles(&self) -> Vec<[u32; 3]> {
+        self.inner().map(|(t, _)| t).collect()
+    }
+
+    /// Per triangle of [`Tri::triangles`], whether it lies on a boundary
+    /// chord: one of its edges is a constraint that is no virtual seam's.
+    pub(super) fn on_chord(&self) -> Vec<bool> {
+        self.inner().map(|(_, chord)| chord).collect()
+    }
+
+    fn inner(&self) -> impl Iterator<Item = ([u32; 3], bool)> + '_ {
         let pole_pair = |a: u32, b: u32| {
             let (a, b) = (a as usize, b as usize);
             self.pole[a] && self.pole[b] && self.mesh.point(a) == self.mesh.point(b)
@@ -408,9 +427,14 @@ impl Tri {
         self.cdt
             .inner_faces()
             .filter(|f| self.inside[f.fix().index()])
-            .map(|f| f.vertices().map(|v| self.ours[v.fix().index()]))
-            .filter(|&[a, b, c]| !(pole_pair(a, b) || pole_pair(b, c) || pole_pair(c, a)))
-            .collect()
+            .map(|f| {
+                let chord = f.adjacent_edges().into_iter().any(|e| {
+                    let (i, j) = (e.from().fix().index(), e.to().fix().index());
+                    e.is_constraint_edge() && !self.seams.contains(&(i.min(j), i.max(j)))
+                });
+                (f.vertices().map(|v| self.ours[v.fix().index()]), chord)
+            })
+            .filter(move |&([a, b, c], _)| !(pole_pair(a, b) || pole_pair(b, c) || pole_pair(c, a)))
     }
 }
 
