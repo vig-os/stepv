@@ -33,8 +33,8 @@
 //! exact, as both are combinatorial.
 //!
 //! A virtual seam ([`super::analytic`]) is a run of constraints like any
-//! other; one that would cross or touch another is routed
-//! `loop:seam-crosses`.
+//! other, added after every other loop's; one that would cross or touch
+//! another is routed `loop:seam-crosses`.
 //!
 //! **Degenerate loops** route too: fewer than three distinct points or a
 //! zero-length segment (`loop:degenerate`), a loop through one (u, v) twice
@@ -62,9 +62,11 @@ pub const FLOOR_MM: f64 = 1e-7;
 /// [`FLOOR_MM`].
 pub const FLOORED: Reason = Reason("uncertainty:floored");
 
-/// The most Steiner points one face may take; more is routed (`too many
-/// points`) rather than exhausting memory.
-pub const MAX_STEINER: usize = 1 << 22;
+/// The most points one face may add to its boundary's (a virtual seam's
+/// two copies, a pole's vertices and Steiner points, together); more is
+/// routed (`too many points`), checked before they are inserted, rather
+/// than exhausting memory.
+pub const MAX_STEINER: usize = 1 << 20;
 
 /// A face's representation context, as the face needs it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -278,13 +280,18 @@ pub(super) fn triangulate(loops: &[Vec<Vertex>], same_sense: bool) -> Result<Tri
         return Err(route("loop:degenerate"));
     }
     // Every vertex first, so no later point can land on a constraint. A
-    // segment that fails from a virtual seam's vertex is the seam's.
+    // segment that fails from a virtual seam's vertex is the seam's. The
+    // seam's segments go last, so a loop that crosses a seam is found
+    // adding the seam's segment, and routed as the seam's.
     let segments = || {
         handles.iter().zip(loops).flat_map(|(hs, lp)| {
             (0..hs.len()).map(move |k| (hs[k], hs[(k + 1) % hs.len()], lp[k].cut))
         })
     };
-    for (a, b, cut) in segments() {
+    let ordered = segments()
+        .filter(|s| !s.2)
+        .chain(segments().filter(|s| s.2));
+    for (a, b, cut) in ordered {
         let fail = |r: &'static str| Err(route(if cut { "loop:seam-crosses" } else { r }));
         if t.cdt.exists_constraint(a, b) {
             return fail("rs-fail:loops-overlap");
@@ -334,13 +341,18 @@ impl Tri {
     /// Adds each of `grid` that lies strictly inside a triangle inside the
     /// face, or on an edge between two such that is no constraint, as a
     /// Steiner point at 3-D point `at(uv)`: never on a constraint, so no
-    /// boundary segment is split.
+    /// boundary segment is split. Each point takes one of `budget`, checked
+    /// before any is inserted: past it, the face is routed (`too many
+    /// points`) with nothing more allocated.
     pub(super) fn steiner(
         &mut self,
-        grid: impl Iterator<Item = [f64; 2]>,
+        grid: &[[f64; 2]],
         at: impl Fn([f64; 2]) -> [f64; 3],
+        budget: &mut usize,
     ) -> Result<(), Route> {
         let keep: Vec<[f64; 2]> = grid
+            .iter()
+            .copied()
             .filter(|q| {
                 let p = Point2::new(q[0], q[1]);
                 let inside = |f: spade::handles::FaceHandle<'_, _, _, _, _, _>| {
@@ -356,6 +368,9 @@ impl Tri {
                 }
             })
             .collect();
+        *budget = budget
+            .checked_sub(keep.len())
+            .ok_or(route("too many points"))?;
         for q in keep {
             let n = self.uv.len();
             self.insert(q)?;

@@ -49,6 +49,15 @@
 //! (`loop:seam-crosses`); any other set of wrapping loops (three, or two
 //! turning alike) is routed `loop:seam-unresolved`.
 //!
+//! **One branch of u.** Each loop is unwrapped from its own raw u, so every
+//! loop but the domain's outer boundary (the cut-open loop, else the loop
+//! of widest u span: a seam edge's, or a partial face's outer loop) is
+//! moved by the multiple of 2π that puts it inside that boundary: its first
+//! point that lies inside exactly one translate of it decides. That tests
+//! the point against the boundary at its own v, so a slanted seam, virtual
+//! or real, is met where it runs. A hole that does cross the seam lands
+//! across it, and is routed `loop:seam-crosses`.
+//!
 //! **Steiner grid.** The triangulation runs in scaled coordinates
 //! `(u·s_u, v·s_v)`: s_u the largest radius on the boundary, s_v the length
 //! per unit v along a ruling (1, or 1/cos α). The curved direction u takes
@@ -60,7 +69,10 @@
 //! the empty-circle test in (u, v) accepts. Instead, where a triangle breaks
 //! the bound, its (u, v) centroid is added: strictly inside a triangle
 //! inside the face, so never on a constraint. Up to 16 rounds; a face still
-//! beyond the bound is routed (`rs-fail:deflection`).
+//! beyond the bound after them is routed (`rs-fail:deflection`), never
+//! returned. A virtual seam's two copies, the poles' vertices and the
+//! Steiner points share [`MAX_STEINER`], checked before each batch is
+//! inserted: past it the face is routed (`too many points`).
 //!
 //! **The deflection bound, checked.** Every triangle is checked, and the
 //! face is routed (`rs-fail:deflection`) unless, with 1e-9 relative allowed
@@ -106,12 +118,12 @@ struct Surface {
     shape: Elementary,
 }
 
-/// A boundary point inverted: its u (raw, in (−π, π]) and v, and its pole:
-/// −1 at the apex, 0 elsewhere.
+/// A boundary point inverted: its u (raw, in (−π, π]) and v, and whether
+/// it is the apex.
 struct Inv {
     u: f64,
     v: f64,
-    pole: f64,
+    pole: bool,
 }
 
 /// A loop in unscaled (u, v), and its net turns about the axis.
@@ -183,8 +195,8 @@ impl Surface {
             return Err(route("curve:off-surface"));
         }
         let (pole, v) = match self.apex() {
-            Some(v) if rho <= tol => (-1., v),
-            _ => (0., h),
+            Some(v) if rho <= tol => (true, v),
+            _ => (false, h),
         };
         Ok(Inv {
             u: b.atan2(a),
@@ -209,7 +221,7 @@ impl Surface {
         let n = pts.len();
         let k0 = inv
             .iter()
-            .position(|q| q.pole == 0.)
+            .position(|q| !q.pole)
             .ok_or(route("loop:degenerate"))?;
         let ss = if same_sense { 1. } else { -1. };
         let vertex = |k: usize, uv: [f64; 2], pole: bool| Vertex {
@@ -225,7 +237,7 @@ impl Surface {
         for step in 1..=n {
             let k = (k0 + step) % n;
             let q = &inv[k];
-            if q.pole != 0. {
+            if q.pole {
                 if pole.replace(k).is_some() {
                     return Err(route("loop:degenerate"));
                 }
@@ -233,7 +245,8 @@ impl Surface {
             }
             let nu = match pole.take() {
                 Some(pk) => {
-                    let dir = -inv[pk].pole * ss;
+                    // Towards +u about the apex, seen from the face.
+                    let dir = ss;
                     let mut turn = (dir * (q.u - u)).rem_euclid(TAU);
                     if turn == 0. {
                         turn = TAU;
@@ -276,14 +289,18 @@ impl Surface {
 
     /// The virtual seam's interior points from `a` to `b` (unscaled), at
     /// most a grid step `h` (unscaled) apart. Both copies use these, so
-    /// their 3-D points are one.
-    fn seam(&self, a: [f64; 2], b: [f64; 2], h: [f64; 2]) -> Vec<Vertex> {
+    /// their 3-D points are one. More than [`MAX_STEINER`] is routed.
+    fn seam(&self, a: [f64; 2], b: [f64; 2], h: [f64; 2]) -> Result<Vec<Vertex>, Route> {
         let n = ((b[0] - a[0]) / h[0])
             .abs()
             .max(((b[1] - a[1]) / h[1]).abs())
-            .ceil();
-        let n = n.clamp(1., MAX_STEINER as f64) as usize;
-        (1..n)
+            .ceil()
+            .max(1.);
+        if n.is_nan() || n > MAX_STEINER as f64 {
+            return Err(route("too many points"));
+        }
+        let n = n as usize;
+        Ok((1..n)
             .map(|i| {
                 let t = i as f64 / n as f64;
                 let uv = [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
@@ -295,7 +312,7 @@ impl Surface {
                     cut: true,
                 }
             })
-            .collect()
+            .collect())
     }
 
     /// Whether triangle `t` (vertices at unscaled `uv`, normals unflipped
@@ -322,8 +339,9 @@ impl Surface {
 /// `lp` with a vertex on each grid column `u0 + k·du` along each pole's
 /// line between its two ends, all one 3-D point: on the columns, so no
 /// triangle joins a pole vertex to two points of one ruling, which would be
-/// collinear in 3-D.
-fn fill_poles(lp: &[Vertex], u0: f64, du: f64) -> Vec<Vertex> {
+/// collinear in 3-D. Each vertex added takes one of `budget`; past it the
+/// face is routed (`too many points`).
+fn fill_poles(lp: &[Vertex], u0: f64, du: f64, budget: &mut usize) -> Result<Vec<Vertex>, Route> {
     let mut out = Vec::with_capacity(lp.len());
     for (k, a) in lp.iter().enumerate() {
         out.push(*a);
@@ -331,8 +349,8 @@ fn fill_poles(lp: &[Vertex], u0: f64, du: f64) -> Vec<Vertex> {
         if a.pole && b.pole && a.p == b.p {
             let col = |u: f64| (u - u0) / du;
             let (i, j) = (col(a.uv[0]), col(b.uv[0]));
-            if (j - i).abs() > MAX_STEINER as f64 {
-                continue;
+            if (j - i).is_nan() || (j - i).abs() > *budget as f64 {
+                return Err(route("too many points"));
             }
             let ks: Vec<f64> = if i < j {
                 (i.floor() as i64 + 1..=j.ceil() as i64 - 1)
@@ -344,6 +362,7 @@ fn fill_poles(lp: &[Vertex], u0: f64, du: f64) -> Vec<Vertex> {
                     .map(|k| k as f64)
                     .collect()
             };
+            let before = out.len();
             out.extend(
                 ks.into_iter()
                     .filter(|&k| k != i && k != j)
@@ -352,9 +371,54 @@ fn fill_poles(lp: &[Vertex], u0: f64, du: f64) -> Vec<Vertex> {
                         ..*a
                     }),
             );
+            *budget = budget
+                .checked_sub(out.len() - before)
+                .ok_or(route("too many points"))?;
         }
     }
-    out
+    Ok(out)
+}
+
+/// Whether `q` lies inside the polygon `lp` in (u, v), by the even-odd
+/// rule (a point on it may count either way).
+fn encloses(lp: &[Vertex], [u, v]: [f64; 2]) -> bool {
+    let mut odd = false;
+    for (k, a) in lp.iter().enumerate() {
+        let ([au, av], [bu, bv]) = (a.uv, lp[(k + 1) % lp.len()].uv);
+        if (av > v) != (bv > v) && u < au + (v - av) / (bv - av) * (bu - au) {
+            odd = !odd;
+        }
+    }
+    odd
+}
+
+/// Moves every loop but `loops[r]`, the domain's outer boundary in (u, v),
+/// into the one branch of u the domain covers (module docs): by the
+/// multiple of 2π that puts the first of its points inside exactly one
+/// translate of `loops[r]`'s inside. A loop with no such point is left
+/// where it is, for the triangulation to route.
+fn branch(loops: &mut [Vec<Vertex>], r: usize) {
+    let us = || loops[r].iter().map(|q| q.uv[0]);
+    let (lo, hi) = (us().fold(f64::MAX, f64::min), us().fold(f64::MIN, f64::max));
+    for l in 0..loops.len() {
+        if l == r {
+            continue;
+        }
+        let turn = loops[l].iter().find_map(|q| {
+            let ks = ((lo - q.uv[0]) / TAU).ceil() as i64..=((hi - q.uv[0]) / TAU).floor() as i64;
+            let mut inside =
+                ks.filter(|&k| encloses(&loops[r], [q.uv[0] + TAU * k as f64, q.uv[1]]));
+            match (inside.next(), inside.next()) {
+                (Some(k), None) => Some(k),
+                _ => None,
+            }
+        });
+        if let Some(k) = turn {
+            for q in &mut loops[l] {
+                q.uv[0] += TAU * k as f64;
+            }
+        }
+    }
 }
 
 /// Meshes the `ADVANCED_FACE` `face` on a cylinder or cone from `edges`,
@@ -392,7 +456,7 @@ pub fn mesh(
     for &b in &bounds {
         if let Some(v) = curve::vertex_loop(g, b) {
             let p = curve::vertex(g, v, ctx.mm_per_unit).map_err(Route::Face)?;
-            if s.invert(p, ctx.uncertainty)?.pole == 0. || apex.replace(p).is_some() {
+            if !s.invert(p, ctx.uncertainty)?.pole || apex.replace(p).is_some() {
                 return Err(route("loop:pole"));
             }
             continue;
@@ -412,8 +476,9 @@ pub fn mesh(
     };
     let (scale, h) = s.grid(all(), tol);
     let step = [h[0] / scale[0], h[1] / scale[1]];
-    match (wraps.as_slice(), s.apex()) {
-        ([], _) if apex.is_none() => {}
+    // The domain's outer boundary when a virtual seam cuts it open.
+    let outer = match (wraps.as_slice(), s.apex()) {
+        ([], _) if apex.is_none() => None,
         ([one, two], _) if apex.is_none() && one.turns.abs() == 1. && one.turns == -two.turns => {
             let a = one.vs[0];
             // B: a point of the other loop nearest u_A in u, a turn aside.
@@ -432,14 +497,14 @@ pub fn mesh(
                 )
                 .collect();
             let (b, on) = (second[0], TAU * one.turns);
-            let cut = s.seam(a.uv, b.uv, step);
+            let cut = s.seam(a.uv, b.uv, step)?;
             let mut lp = one.vs.clone();
             lp.push(shift(a, on, true));
             lp.extend(cut.iter().map(|&v| shift(v, on, true)));
             lp.extend(second.iter().map(|&v| shift(v, on, false)));
             lp.push(shift(b, 0., true));
             lp.extend(cut.iter().rev());
-            loops.push(lp);
+            Some((lp, cut.len()))
         }
         ([one], Some(va)) if one.turns.abs() == 1. => {
             let a = one.vs[0];
@@ -451,16 +516,35 @@ pub fn mesh(
                 pole: true,
                 cut: false,
             };
-            let cut = s.seam(a.uv, [a.uv[0], va], step);
+            let cut = s.seam(a.uv, [a.uv[0], va], step)?;
             let mut lp = one.vs.clone();
             lp.push(shift(a, on, true));
             lp.extend(cut.iter().map(|&v| shift(v, on, true)));
             lp.push(pole);
             lp.push(shift(pole, -on, true));
             lp.extend(cut.iter().rev());
-            loops.push(lp);
+            Some((lp, cut.len()))
         }
         _ => return Err(route("loop:seam-unresolved")),
+    };
+    // Seam, pole and Steiner points share one budget (module docs).
+    let mut budget = MAX_STEINER;
+    // The domain's outer boundary: the cut-open loop, else the loop of
+    // widest u span, which encloses every other in (u, v).
+    let span = |lp: &Vec<Vertex>| {
+        let us = || lp.iter().map(|q| q.uv[0]);
+        us().fold(f64::MIN, f64::max) - us().fold(f64::MAX, f64::min)
+    };
+    let r = match outer {
+        Some((lp, n)) => {
+            budget = budget.checked_sub(2 * n).ok_or(route("too many points"))?;
+            loops.push(lp);
+            Some(loops.len() - 1)
+        }
+        None => (0..loops.len()).max_by(|&i, &k| span(&loops[i]).total_cmp(&span(&loops[k]))),
+    };
+    if let Some(r) = r {
+        branch(&mut loops, r);
     }
     let lo = loops
         .iter()
@@ -468,7 +552,7 @@ pub fn mesh(
         .map(|q| q.uv[0])
         .fold(f64::MAX, f64::min);
     for lp in &mut loops {
-        *lp = fill_poles(lp, lo, step[0]);
+        *lp = fill_poles(lp, lo, step[0], &mut budget)?;
         for q in lp.iter_mut() {
             q.uv = [q.uv[0] * scale[0], q.uv[1] * scale[1]];
         }
@@ -493,7 +577,7 @@ pub fn mesh(
         if bad.is_empty() {
             break;
         }
-        t.steiner(bad.into_iter(), at)?;
+        t.steiner(&bad, at, &mut budget)?;
     }
     let flip = same_sense == reversed;
     let (mut m, uv, pole) = t.into_mesh(flip);

@@ -191,7 +191,20 @@ fn check(
     length: f64,
     outward: f64,
 ) {
-    let (d, a) = (tol().linear(), tol().angular());
+    check_within(g, p, face, m, exact, [area, length, outward], tol());
+}
+
+/// [`check`] within `tol`, with `[area, length, outward]`.
+fn check_within(
+    g: &Graph,
+    p: &Polylines,
+    face: u32,
+    m: &FaceMesh,
+    exact: &Exact,
+    [area, length, outward]: [f64; 3],
+    tol: Tolerance,
+) {
+    let (d, a) = (tol.linear(), tol.angular());
     let n = m.x.len();
     for v in [&m.x, &m.y, &m.z, &m.nx, &m.ny, &m.nz] {
         assert_eq!(v.len(), n);
@@ -327,6 +340,11 @@ fn check(
 /// A cylinder of radius 1 about z from z = 0 to 2, its band bounded by two
 /// circles and the seam line at u = 0 (OCCT's form).
 fn full_cylinder(f: &mut F, same_sense: bool) -> u32 {
+    full_cylinder_with(f, same_sense, &[])
+}
+
+/// [`full_cylinder`] with the bounds `holes` too.
+fn full_cylinder_with(f: &mut F, same_sense: bool, holes: &[u32]) -> u32 {
     let (z, x) = ([0., 0., 1.], [1., 0., 0.]);
     let (p0, p1) = ([1., 0., 0.], [1., 0., 2.]);
     let (v0, v1) = (f.vertex(p0), f.vertex(p1));
@@ -341,7 +359,7 @@ fn full_cylinder(f: &mut F, same_sense: bool) -> u32 {
     } else {
         f.bound(&[(seam, true), (top, true), (seam, false), (bottom, false)])
     };
-    f.face(&[b], cyl, same_sense)
+    f.face(&[&[b], holes].concat(), cyl, same_sense)
 }
 
 #[test]
@@ -389,6 +407,11 @@ fn a_partial_cylinder() {
 /// (radius tan 30° there), from the apex to its base circle at z = 2,
 /// bounded by the base and a seam line to the apex.
 fn cone_to_apex(f: &mut F, semi: &str) -> (u32, f64) {
+    cone_to_apex_facing(f, semi, true)
+}
+
+/// [`cone_to_apex`], its face facing out when `same_sense`, else in.
+fn cone_to_apex_facing(f: &mut F, semi: &str, same_sense: bool) -> (u32, f64) {
     let t = 30f64.to_radians();
     let rb = 2. * t.tan();
     let (pa, pb) = ([0.; 3], [rb, 0., 2.]);
@@ -401,8 +424,12 @@ fn cone_to_apex(f: &mut F, semi: &str) -> (u32, f64) {
         [0., 0., 1.],
         &format!("{},{semi}", num(t.tan())),
     );
-    let b = f.bound(&[(seam, true), (base, false), (seam, false)]);
-    (f.face(&[b], cone, true), t)
+    let b = if same_sense {
+        f.bound(&[(seam, true), (base, false), (seam, false)])
+    } else {
+        f.bound(&[(seam, true), (base, true), (seam, false)])
+    };
+    (f.face(&[b], cone, same_sense), t)
 }
 
 #[test]
@@ -431,6 +458,11 @@ fn a_cone_down_to_its_apex() {
 /// The cone of [`cone_to_apex`] bounded by its base circle alone, with a
 /// `VERTEX_LOOP` at the apex when `vertex_loop`.
 fn cone_base_only(f: &mut F, vertex_loop: bool, semi: &str) -> (u32, f64) {
+    cone_base_with(f, vertex_loop, semi, &[])
+}
+
+/// [`cone_base_only`] with the bounds `holes` too.
+fn cone_base_with(f: &mut F, vertex_loop: bool, semi: &str, holes: &[u32]) -> (u32, f64) {
     let t = 30f64.to_radians();
     let rb = 2. * t.tan();
     let vb = f.vertex([rb, 0., 2.]);
@@ -447,6 +479,7 @@ fn cone_base_only(f: &mut F, vertex_loop: bool, semi: &str) -> (u32, f64) {
         let lp = f.add(&format!("VERTEX_LOOP('',#{va})"));
         bounds.push(f.add(&format!("FACE_BOUND('',#{lp},.T.)")));
     }
+    bounds.extend(holes);
     (f.face(&bounds, cone, true), t)
 }
 
@@ -750,4 +783,360 @@ fn a_floored_context_meshes_a_point_a_declared_one_routes() {
     assert_eq!(r.unwrap_err(), reason("curve:off-surface"));
     let floored = Context::new(1., 1., Some(1e-17));
     assert!(mesh(&g, node(&g, face), &p, floored, tol(), false).is_ok());
+}
+
+/// The half-width in u of [`window`]'s holes.
+const W: f64 = 0.3;
+
+/// A hole in the surface of revolution about z whose radius at z is
+/// `rho(z)` (linear in z) and whose length per unit z along a ruling is
+/// `per_z`: u from `uc − W` to `uc + W`, z from `z0` to `z1`, two rulings
+/// and two arcs, walked clockwise in (u, v). Its bound, its area and its
+/// arcs' length.
+fn window(
+    f: &mut F,
+    rho: &dyn Fn(f64) -> f64,
+    per_z: f64,
+    uc: f64,
+    [z0, z1]: [f64; 2],
+) -> [f64; 3] {
+    let at = |u: f64, z: f64| [rho(z) * u.cos(), rho(z) * u.sin(), z];
+    let pts = [
+        at(uc - W, z0),
+        at(uc - W, z1),
+        at(uc + W, z1),
+        at(uc + W, z0),
+    ];
+    let v: Vec<u32> = pts.iter().map(|&q| f.vertex(q)).collect();
+    let (z, x) = ([0., 0., 1.], [1., 0., 0.]);
+    let up = f.line(v[0], v[1], pts[0], pts[1]);
+    let a1 = f.circle([0., 0., z1], z, x, rho(z1));
+    let top = f.edge(v[1], v[2], a1);
+    let down = f.line(v[2], v[3], pts[2], pts[3]);
+    let a0 = f.circle([0., 0., z0], z, x, rho(z0));
+    let bottom = f.edge(v[0], v[3], a0);
+    let b = f.bound(&[(up, true), (top, true), (down, true), (bottom, false)]);
+    let (r0, r1) = (rho(z0), rho(z1));
+    [
+        f64::from(b),
+        W * (r0 + r1) * (z1 - z0) * per_z,
+        2. * W * (r0 + r1),
+    ]
+}
+
+/// Holes at +u and −u off the seam and one across u = ±π, on the unit
+/// cylinder from z = 0.6 to 1.4: their bounds, area and arcs' length.
+fn cylinder_holes(f: &mut F, us: [f64; 3]) -> (Vec<u32>, f64, f64) {
+    let (mut bounds, mut area, mut length) = (Vec::new(), 0., 0.);
+    for uc in us {
+        let [b, a, l] = window(f, &|_| 1., 1., uc, [0.6, 1.4]);
+        bounds.push(b as u32);
+        area += a;
+        length += l;
+    }
+    (bounds, area, length)
+}
+
+#[test]
+fn holes_off_a_virtual_seam_mesh_in_its_branch() {
+    // The band's domain is u ∈ [0, 2π] (A at u = 0): the hole at −π/2, and
+    // the one across ±π, start at raw u < 0 and must move a turn on.
+    let mut f = F::default();
+    let (b0, b1, cyl) = band(&mut f);
+    let (holes, ha, hl) = cylinder_holes(&mut f, [PI / 2., -PI / 2., PI]);
+    let face = f.face(&[&[b0, b1][..], &holes].concat(), cyl, true);
+    let (g, p, m) = run(&f, face);
+    check(
+        &g,
+        &p,
+        face,
+        &m,
+        &cylinder(1.),
+        4. * PI - ha,
+        4. * PI + hl,
+        1.,
+    );
+}
+
+#[test]
+fn holes_off_a_real_seam_mesh_in_its_branch() {
+    let mut f = F::default();
+    let (holes, ha, hl) = cylinder_holes(&mut f, [PI / 2., -PI / 2., PI]);
+    let face = full_cylinder_with(&mut f, true, &holes);
+    let (g, p, m) = run(&f, face);
+    check(
+        &g,
+        &p,
+        face,
+        &m,
+        &cylinder(1.),
+        4. * PI - ha,
+        4. * PI + hl,
+        1.,
+    );
+}
+
+#[test]
+fn holes_in_a_partial_cylinder_across_u_pi() {
+    // u from π/2 to 3π/2 (across the raw branch's end at ±π), z from 0 to
+    // 2, with holes at u = 2.2, −2.2 and π.
+    let mut f = F::default();
+    let (holes, ha, hl) = cylinder_holes(&mut f, [2.2, -2.2, PI]);
+    let (z, x) = ([0., 0., 1.], [1., 0., 0.]);
+    let pts = [[0., 1., 0.], [0., -1., 0.], [0., -1., 2.], [0., 1., 2.]];
+    let v: Vec<u32> = pts.iter().map(|&q| f.vertex(q)).collect();
+    let c0 = f.circle([0.; 3], z, x, 1.);
+    let c1 = f.circle([0., 0., 2.], z, x, 1.);
+    let lo = f.edge(v[0], v[1], c0);
+    let up = f.line(v[1], v[2], pts[1], pts[2]);
+    let hi = f.edge(v[3], v[2], c1);
+    let down = f.line(v[3], v[0], pts[3], pts[0]);
+    let b = f.bound(&[(lo, true), (up, true), (hi, false), (down, true)]);
+    let cyl = f.surface("CYLINDRICAL_SURFACE", [0.; 3], "1.");
+    let face = f.face(&[&[b][..], &holes].concat(), cyl, true);
+    let (g, p, m) = run(&f, face);
+    check(
+        &g,
+        &p,
+        face,
+        &m,
+        &cylinder(1.),
+        2. * PI - ha,
+        2. * PI + hl,
+        1.,
+    );
+}
+
+#[test]
+fn holes_in_a_cone_mesh_in_its_branch() {
+    // The cone to its apex by a VERTEX_LOOP: its base walked −u, so its
+    // domain is u ∈ [−2π, 0], and the hole at +π/2 moves a turn back.
+    let mut f = F::default();
+    let t = 30f64.to_radians();
+    let (mut holes, mut ha, mut hl) = (Vec::new(), 0., 0.);
+    for uc in [PI / 2., -PI / 2., PI] {
+        let [b, a, l] = window(&mut f, &|z| z * t.tan(), 1. / t.cos(), uc, [0.8, 1.6]);
+        holes.push(b as u32);
+        ha += a;
+        hl += l;
+    }
+    let (face, _) = cone_base_with(&mut f, true, &num(t), &holes);
+    let (g, p, m) = run(&f, face);
+    let rb = 2. * t.tan();
+    let area = PI * rb * 2. / t.cos() - ha;
+    check(&g, &p, face, &m, &cone(t), area, TAU * rb + hl, 1.);
+}
+
+/// A band of the unit cylinder from z = 0 to 2, two circles, the top's
+/// vertex at u = `phi`: a virtual seam from u = 0 to the top point nearest.
+fn slanted_band(f: &mut F, phi: f64) -> u32 {
+    let (z, x) = ([0., 0., 1.], [1., 0., 0.]);
+    let v0 = f.vertex([1., 0., 0.]);
+    let v1 = f.vertex([phi.cos(), phi.sin(), 2.]);
+    let c0 = f.circle([0.; 3], z, x, 1.);
+    let c1 = f.circle([0., 0., 2.], z, [phi.cos(), phi.sin(), 0.], 1.);
+    let (lo, hi) = (f.edge(v0, v0, c0), f.edge(v1, v1, c1));
+    let cyl = f.surface("CYLINDRICAL_SURFACE", [0.; 3], "1.");
+    let (b0, b1) = (f.bound(&[(lo, true)]), f.bound(&[(hi, false)]));
+    f.face(&[b0, b1], cyl, true)
+}
+
+#[test]
+fn a_slanted_virtual_seam() {
+    // u_B ≠ u_A: the top circle's points are offset from u_A = 0. The seam's
+    // two copies share their 3-D points bit for bit, which `check`'s
+    // watertightness needs (a copy apart leaves its edges used once); its
+    // ends A and B are two vertices each.
+    let twice = |m: &FaceMesh| {
+        let mut seen: HashMap<[u64; 3], usize> = HashMap::new();
+        for i in 0..m.x.len() {
+            *seen.entry(m.point(i).map(f64::to_bits)).or_default() += 1;
+        }
+        seen.values().filter(|&&k| k == 2).count()
+    };
+    let mut f = F::default();
+    let face = slanted_band(&mut f, 0.03);
+    let (g, p, m) = run(&f, face);
+    check(&g, &p, face, &m, &cylinder(1.), 4. * PI, 4. * PI, 1.);
+    assert!(twice(&m) >= 2, "A and B, twice each");
+    // The widest slant a circle allows: three points a third of a turn
+    // apart (d = 0.6, a = 2.2), the top's at ±π/3 from u_A, a tie. Each
+    // step of a wrapping loop is under π, so some point of it is within
+    // π/2 of any u: |Δu| = π itself can't arise.
+    let coarse = Tolerance::from_mm(0.6, 2.2).unwrap();
+    let mut f = F::default();
+    let face = slanted_band(&mut f, PI / 3.);
+    let (g, p, m) = run_with(&f, face, coarse, false);
+    let m = m.unwrap();
+    assert_eq!(p.get(m.points[0].edge).unwrap().unwrap().len(), 4);
+    check_within(
+        &g,
+        &p,
+        face,
+        &m,
+        &cylinder(1.),
+        [4. * PI, 4. * PI, 1.],
+        coarse,
+    );
+    assert!(twice(&m) >= 2, "A and B, twice each");
+}
+
+/// A closed degree-1 B-spline through the unit cylinder's points at
+/// (u, z) in `uz`, the first repeated last: a polyline on the surface.
+fn polygon(f: &mut F, uz: &[[f64; 2]]) -> u32 {
+    let at = |[u, z]: [f64; 2]| [u.cos(), u.sin(), z];
+    let mut refs: Vec<String> = uz.iter().map(|&q| format!("#{}", f.pt(at(q)))).collect();
+    refs.push(refs[0].clone());
+    let n = uz.len();
+    let mults: Vec<String> = (0..=n)
+        .map(|k| if k == 0 || k == n { "2" } else { "1" }.to_string())
+        .collect();
+    let knots: Vec<String> = (0..=n).map(|k| num(k as f64)).collect();
+    let bs = f.add(&format!(
+        "B_SPLINE_CURVE_WITH_KNOTS('',1,({}),.UNSPECIFIED.,.T.,.F.,({}),({}),.UNSPECIFIED.)",
+        refs.join(","),
+        mults.join(","),
+        knots.join(",")
+    ));
+    let v = f.vertex(at(uz[0]));
+    f.edge(v, v, bs)
+}
+
+#[test]
+fn a_loop_across_the_seam_routes_as_the_seams() {
+    // The top loop wraps once but zig-zags across u ≈ 0 below its point
+    // nearest u_A, B = (0.05, 1.8): the seam from (0, 0) to B crosses two of
+    // its segments, which are added before the seam's second copy.
+    let mut f = F::default();
+    let (z, x) = ([0., 0., 1.], [1., 0., 0.]);
+    let v0 = f.vertex([1., 0., 0.]);
+    let c0 = f.circle([0.; 3], z, x, 1.);
+    let lo = f.edge(v0, v0, c0);
+    let zig = polygon(
+        &mut f,
+        &[
+            [-0.4, 1.],
+            [0.4, 1.],
+            [0.4, 1.4],
+            [-0.2, 1.4],
+            [-0.2, 1.8],
+            [0.05, 1.8],
+            [1.5, 1.8],
+            [3., 1.8],
+            [5.5, 1.],
+        ],
+    );
+    let cyl = f.surface("CYLINDRICAL_SURFACE", [0.; 3], "1.");
+    let (b0, b1) = (f.bound(&[(lo, true)]), f.bound(&[(zig, false)]));
+    let face = f.face(&[b0, b1], cyl, true);
+    assert_eq!(
+        run_with(&f, face, tol(), false).2.unwrap_err(),
+        reason("loop:seam-crosses")
+    );
+}
+
+#[test]
+fn a_tiny_deflection_routes_too_many_points() {
+    // A round patch on the unit cylinder, its boundary 64 points on a
+    // circle of radius 0.5 in (u, z), at d = 1e-9 mm: every triangle may
+    // span about 9e-5 in u, so the patch needs some 1e8 points, past
+    // MAX_STEINER. The cap is checked before each round's points are
+    // inserted, so it routes after at most MAX_STEINER of them.
+    let mut f = F::default();
+    let uz: Vec<[f64; 2]> = (0..64)
+        .map(|k| {
+            let t = TAU * f64::from(k) / 64.;
+            [0.5 * t.cos(), 1. + 0.5 * t.sin()]
+        })
+        .collect();
+    let e = polygon(&mut f, &uz);
+    let b = f.bound(&[(e, true)]);
+    let cyl = f.surface("CYLINDRICAL_SURFACE", [0.; 3], "1.");
+    let face = f.face(&[b], cyl, true);
+    let tiny = Tolerance::from_mm(1e-9, 0.3).unwrap();
+    let start = std::time::Instant::now();
+    let r = run_with(&f, face, tiny, false).2;
+    assert_eq!(r.unwrap_err(), reason("too many points"));
+    eprintln!(
+        "too many points routed in {:.2} s",
+        start.elapsed().as_secs_f64()
+    );
+}
+
+#[test]
+fn normals_and_winding_in_all_four_senses() {
+    // same_sense × reversed in its shell: the normals point out exactly when
+    // same_sense ≠ reversed, and the triangles wind about them (`check`).
+    for same_sense in [true, false] {
+        for reversed in [false, true] {
+            let outward = if same_sense == reversed { -1. } else { 1. };
+            let mut f = F::default();
+            let face = full_cylinder(&mut f, same_sense);
+            let (g, p, m) = run_with(&f, face, tol(), reversed);
+            let m = m.unwrap();
+            check(&g, &p, face, &m, &cylinder(1.), 4. * PI, 4. * PI, outward);
+            let mut f = F::default();
+            let (face, t) = cone_to_apex_facing(&mut f, &num(30f64.to_radians()), same_sense);
+            let (g, p, m) = run_with(&f, face, tol(), reversed);
+            let m = m.unwrap();
+            let rb = 2. * t.tan();
+            let area = PI * rb * 2. / t.cos();
+            check(&g, &p, face, &m, &cone(t), area, TAU * rb, outward);
+        }
+    }
+}
+
+#[test]
+fn the_other_nappe_and_misplaced_poles_route() {
+    let t = 30f64.to_radians();
+    let semi = num(t);
+    // A circle on the cone's other nappe (z < 0, below the apex at 0).
+    let mut f = F::default();
+    let rb = 2. * t.tan();
+    let v = f.vertex([rb, 0., -2.]);
+    let c = f.circle([0., 0., -2.], [0., 0., 1.], [1., 0., 0.], rb);
+    let e = f.edge(v, v, c);
+    let cone = f.surface(
+        "CONICAL_SURFACE",
+        [0., 0., 1.],
+        &format!("{},{semi}", num(t.tan())),
+    );
+    let b = f.bound(&[(e, true)]);
+    let face = f.face(&[b], cone, true);
+    assert_eq!(
+        run_with(&f, face, tol(), false).2.unwrap_err(),
+        reason("curve:off-surface")
+    );
+    // Both nappes: that circle and the base circle on the near one.
+    let vb = f.vertex([rb, 0., 2.]);
+    let cb = f.circle([0., 0., 2.], [0., 0., 1.], [1., 0., 0.], rb);
+    let base = f.edge(vb, vb, cb);
+    let near = f.bound(&[(base, false)]);
+    let both = f.face(&[near, b], cone, true);
+    assert_eq!(
+        run_with(&f, both, tol(), false).2.unwrap_err(),
+        reason("curve:off-surface")
+    );
+    // A VERTEX_LOOP off the apex, two at the apex, and one on a cylinder.
+    let loop_at = |f: &mut F, p: [f64; 3]| {
+        let v = f.vertex(p);
+        let lp = f.add(&format!("VERTEX_LOOP('',#{v})"));
+        f.add(&format!("FACE_BOUND('',#{lp},.T.)"))
+    };
+    let off = loop_at(&mut f, [rb, 0., 2.]);
+    let (a1, a2) = (loop_at(&mut f, [0.; 3]), loop_at(&mut f, [0.; 3]));
+    for bounds in [vec![near, off], vec![near, a1, a2]] {
+        let face = f.face(&bounds, cone, true);
+        assert_eq!(
+            run_with(&f, face, tol(), false).2.unwrap_err(),
+            reason("loop:pole")
+        );
+    }
+    let (b0, b1, cyl) = band(&mut f);
+    let on_cyl = loop_at(&mut f, [1., 0., 1.]);
+    let face = f.face(&[b0, b1, on_cyl], cyl, true);
+    assert_eq!(
+        run_with(&f, face, tol(), false).2.unwrap_err(),
+        reason("loop:pole")
+    );
 }

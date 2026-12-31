@@ -49,6 +49,7 @@
 //! `STEPV_PLATE`) is meshed apart, Rust only, with its time and peak RSS
 //! reported. `STEPV_TIMING` names a file whose planar, cylinder and cone
 //! faces are all meshed in Rust, timed, with the share meshed.
+//! `STEPV_SHOW_ROUTE` names a route reason whose faces are listed.
 
 mod corpus;
 mod stepgen;
@@ -478,6 +479,10 @@ impl Rust<'_> {
         let mesh = match mesh {
             Ok(m) => m,
             Err(r) => {
+                // `STEPV_SHOW_ROUTE` names a reason whose faces are listed.
+                if std::env::var("STEPV_SHOW_ROUTE").is_ok_and(|s| s == r.to_string()) {
+                    eprintln!("{here} face #{}: {r}", self.g.id(f).0);
+                }
                 *all.routed.entry(r.to_string()).or_default() += 1;
                 return None;
             }

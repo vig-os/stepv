@@ -5,7 +5,7 @@
 //! polyline, shared by every face that uses it, so neighbouring faces share
 //! their boundary points by construction. Faces refer to those points as
 //! [`edges::EdgePoint`]s; [`plane`] meshes planar faces (M2) and
-//! [`analytic`] cylinders, cones, spheres and tori (M3), both through
+//! [`analytic`] cylinders and cones (M3a; spheres and tori are M3b), both through
 //! [`face`]'s shared triangulation and [`Context`].
 
 pub mod analytic;

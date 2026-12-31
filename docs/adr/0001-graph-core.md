@@ -838,6 +838,16 @@ Otherwise the face is routed (`curve:off-surface`).
     3-D points, so the mesh is watertight once they are identified;
   - a seam that would cross or touch a loop (a hole across it) routes `loop:seam-crosses`; any other
     set of wrapping loops routes `loop:seam-unresolved`.
+- **One branch of u (M3a fix round).** Each loop is unwrapped from its own raw `atan2`, in (−π, π]. So
+  every loop but the domain's outer boundary is then moved by the multiple of 2π that puts it inside that
+  boundary in (u, v). The boundary is the cut-open loop when a virtual seam cuts the face, else the loop
+  of widest u span (a real seam edge's loop, or a partial face's outer loop, which encloses the others).
+  The first point of the loop that lies inside exactly one 2π-translate of the boundary decides the
+  multiple. The test is against the boundary at the point's own v, so a slanted seam, virtual or real,
+  is met where it runs. A hole that does straddle the seam lands across it and routes
+  `loop:seam-crosses`: the seam's segments are added to the triangulation last, so any loop that
+  crosses a seam is found adding the seam's segment. Without this, a hole at u ≈ −π/2 on a band whose
+  domain is [0, 2π] lay outside it and routed `rs-fail:orientation` (the 4 such faces on nist-pmi).
 
   **Why:** it adds no point on any edge, so watertightness with the neighbouring faces is kept.
   **Rejected:** cutting the loops at an isoline, which inserts points on shared edges and breaks it.
@@ -856,7 +866,11 @@ Otherwise the face is routed (`curve:off-surface`).
   (u, v) accepts. On nist-pmi a full grid made 447 such folds, and on Ultimaker 32.7 M triangles in
   197 s. Instead, where a triangle breaks the bound, its (u, v) centroid is added, which lies strictly
   inside a triangle inside the face and so on no constraint. Refinement runs up to 16 rounds, and a face
-  still beyond the bound is routed. A fold at the apex (a 3-D area under 1e-9 of its edges' product)
+  still beyond the bound after them is routed (`rs-fail:deflection`), never returned. A face adds at
+  most `mesh::face::MAX_STEINER` = 2²⁰ points to its boundary's (a virtual seam's two copies, the
+  poles' vertices and the Steiner points together), checked before each batch is inserted, else it is
+  routed (`too many points`): each round can triple the triangles, so without the cap a tiny d/R
+  exhausts memory. A fold at the apex (a 3-D area under 1e-9 of its edges' product)
   routes `rs-fail:degenerate triangle` as a guard (#213). Spheres and tori (M3b) curve in both
   directions and keep the grid.
 - **Doubly curved surfaces (sphere, torus; M3b, #212): boundary triangles up to about 4/3·d.** M1
