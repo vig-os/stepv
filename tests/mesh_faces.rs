@@ -30,10 +30,10 @@
 //! slack there is finite, it must be within it, or the face fails. A face
 //! whose slack there is half its area or more (a small radius, or a narrow
 //! face along curved edges) is then meshed again, at the largest d/2ⁿ that
-//! its radius, area and edges predict brings the slack under 0.4 of it,
-//! else at the smallest d allowed (on a sphere or torus just above the
-//! uncertainty, where Rust meshes) if they predict it under half there,
-//! and must fit there too. One for which
+//! its radius, area and edges predict brings the slack under 0.4 of it;
+//! on a sphere or torus, where Rust meshes only above the uncertainty,
+//! else at the largest d above it so predicted, else at the smallest d
+//! above it if predicted under half there. It must fit there too. One for which
 //! no d tried is predicted to decide, or whose finer mesh routes or still
 //! misses the half, is listed by name with its reason, never passed. The
 //! area a slack is taken against is always OCCT's, never the mesh's own:
@@ -653,10 +653,10 @@ impl Rust<'_> {
     /// it, or the face fails; where the slack decides, that is the verdict.
     /// Else `f` is meshed again at the largest d/2ⁿ whose slack, predicted
     /// from the face's radius (its κ·B), its curved edges' length and `x`,
-    /// is under 0.4 of `x`, else at the smallest d allowed if its predicted
-    /// slack there is under half of `x` (on a sphere or torus just above the
-    /// uncertainty, where Rust meshes: it routes a d no larger), and that
-    /// mesh must fit too. `finer` keeps the finer
+    /// is under 0.4 of `x`; on a sphere or torus, where Rust meshes only
+    /// above the uncertainty (it routes a d no larger), else at the largest
+    /// d above it predicted under 0.4, else at the smallest d above it if
+    /// predicted under half. That mesh must fit too. `finer` keeps the finer
     /// meshes by d, for the next candidate `x`. No verdict depends on `m`'s
     /// area but through `|m.area − x|`: its slack comes from the file.
     fn against(
@@ -690,17 +690,32 @@ impl Rust<'_> {
         } else {
             0.
         };
-        // The smallest d, with no finer one to fall back on, is tried where
-        // its predicted slack decides at all.
-        let smallest = (floor > 0.)
-            .then(|| Tolerance::from_mm(floor.next_up(), a))
-            .flatten()
-            .filter(|&t| predicted(t) < 0.5 * x);
+        // Past the halvings, on a sphere or torus: the largest d above the
+        // floor predicted under 0.4, by bisection, else the smallest d if
+        // predicted under half at all (no finer d is left to fall back on).
+        let below = |l: f64, q: f64| Tolerance::from_mm(l, a).filter(|&t| predicted(t) < q * x);
+        let lowest = floor.next_up();
+        let last = if floor > 0. && below(lowest, 0.4).is_some() {
+            let (mut lo, mut hi) = (lowest, d);
+            for _ in 0..64 {
+                let mid = 0.5 * (lo + hi);
+                if below(mid, 0.4).is_some() {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            below(lo, 0.4)
+        } else if floor > 0. {
+            below(lowest, 0.5)
+        } else {
+            None
+        };
         let Some(t) = (1..=24)
             .filter_map(|n| Tolerance::from_mm(d / f64::from(1u32 << n), a))
             .take_while(|t| t.linear() > floor)
             .find(|&t| predicted(t) < 0.4 * x)
-            .or(smallest)
+            .or(last)
         else {
             return Verdict::Undecided(format!(
                 "slack {:.3} of OCCT's {x} at d = {d}, its vertex gaps {:.3}, no d down to \
