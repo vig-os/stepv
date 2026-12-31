@@ -690,7 +690,7 @@ pub fn query(g: &Graph, s: &Structure, b: &Bounds, filter: &str, limit: Limit)
   torus, and compared there; one for which no such d exists, or whose finer mesh routes or still
   misses the half, is listed by name with its reason (`tests/mesh_faces.rs`).
   - **nist-pmi and occt-import-js (round 3's code; macOS, the Kernel job's counts; Ubuntu where it
-    differs: UBUNTU_NUMBERS):** of 716 sphere and torus faces, 615 within their bound (worst 2.40e-2
+    differs: Ubuntu, sphere and torus 614 within (538 at a finer d), 55 routed (34 `rs-fail:degenerate triangle`), 46 not compared; cylinder and cone 4,772 within (676 at a finer d), 41 routed (5 `loop:degenerate`), 1 not compared; 8,174 compared and within (90.7%)):** of 716 sphere and torus faces, 615 within their bound (worst 2.40e-2
     relative), 539 of them at a finer d; 54 routed (`rs-fail:degenerate triangle` 33, #227;
     `loop:self-touching` 9, `loop:degenerate` 7, `curve:off-surface` 3, `rs-fail:cdt-touching` 1, an
     edge 1); 46 not compared: 34 whose slack stays at least 0.4 of their area at every d above their
