@@ -32,7 +32,8 @@
 //! face along curved edges) is then meshed again, at the largest d/2ⁿ that
 //! its radius, area and edges predict brings the slack under 0.4 of it,
 //! else at the smallest d allowed (on a sphere or torus just above the
-//! uncertainty, where Rust meshes), and must fit there too. One for which
+//! uncertainty, where Rust meshes) if they predict it under half there,
+//! and must fit there too. One for which
 //! no d tried is predicted to decide, or whose finer mesh routes or still
 //! misses the half, is listed by name with its reason, never passed. The
 //! area a slack is taken against is always OCCT's, never the mesh's own:
@@ -652,9 +653,10 @@ impl Rust<'_> {
     /// it, or the face fails; where the slack decides, that is the verdict.
     /// Else `f` is meshed again at the largest d/2ⁿ whose slack, predicted
     /// from the face's radius (its κ·B), its curved edges' length and `x`,
-    /// is under 0.4 of `x`, the smallest d allowed last (on a sphere or
-    /// torus just above the uncertainty, where Rust meshes: it routes a d
-    /// no larger), and that mesh must fit too. `finer` keeps the finer
+    /// is under 0.4 of `x`, else at the smallest d allowed if its predicted
+    /// slack there is under half of `x` (on a sphere or torus just above the
+    /// uncertainty, where Rust meshes: it routes a d no larger), and that
+    /// mesh must fit too. `finer` keeps the finer
     /// meshes by d, for the next candidate `x`. No verdict depends on `m`'s
     /// area but through `|m.area − x|`: its slack comes from the file.
     fn against(
@@ -688,18 +690,21 @@ impl Rust<'_> {
         } else {
             0.
         };
+        // The smallest d, with no finer one to fall back on, is tried where
+        // its predicted slack decides at all.
         let smallest = (floor > 0.)
             .then(|| Tolerance::from_mm(floor.next_up(), a))
-            .flatten();
+            .flatten()
+            .filter(|&t| predicted(t) < 0.5 * x);
         let Some(t) = (1..=24)
             .filter_map(|n| Tolerance::from_mm(d / f64::from(1u32 << n), a))
             .take_while(|t| t.linear() > floor)
-            .chain(smallest)
             .find(|&t| predicted(t) < 0.4 * x)
+            .or(smallest)
         else {
             return Verdict::Undecided(format!(
                 "slack {:.3} of OCCT's {x} at d = {d}, its vertex gaps {:.3}, no d down to \
-                 {floor} predicted under 0.4",
+                 {floor} predicted under 0.4, nor {floor} under 0.5",
                 m.slack(x) / x,
                 m.gaps / x
             ));
