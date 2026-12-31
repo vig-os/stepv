@@ -18,8 +18,20 @@
 //! κ the largest |κ_i|, that lies in `[(1 − κ·B)², (1 + κ·B)²/cos a]`. So
 //! the mesh area is the exact face's within `A·((1 + κ·B)²/cos a − 1)`, plus
 //! `d·L` and the vertex gaps. That holds while κ·B < 1, where the mesh
-//! projects onto the surface one to one; a face at κ·B ≥ 1 is listed by
-//! name and not compared, never passed.
+//! projects onto the surface one to one. θ ≤ a is assumed, not checked: the
+//! mesher compares a triangle's normal with the surface's at its vertices
+//! only, and inside it the surface's turns by up to κ times the triangle's
+//! size more, which the slack doesn't cover.
+//!
+//! **Every compared face can fail.** A face counts as within its bound only
+//! if its whole slack, relative part and bound together, is under half its
+//! area, so a mesh of no area, of half the area or of twice it fails. A
+//! face whose slack at the file's d is past that (a small radius, or a
+//! narrow face along curved edges) is meshed again at the largest d/2ⁿ
+//! that its radius, area and edges predict brings the slack under 0.4 of
+//! it (above the uncertainty on a sphere or torus), and compared there; one for which no such d exists, or whose
+//! finer mesh routes or still misses the half, is listed by name with its
+//! reason, never passed.
 //!
 //! **The exact boundary.** The mesh is bounded by chords of the edge
 //! polylines, OCCT's area by the exact curves. So the mesh area is compared
@@ -103,9 +115,13 @@ struct Tally {
     inconsistent: usize,
     failing: Vec<String>,
     not_compared: Vec<String>,
-    /// Sphere and torus faces whose `κ·B` is at least 1, where the slack is
-    /// no longer a bound: listed, not compared.
-    beyond: Vec<String>,
+    /// Faces whose slack at the file's d is at least half their area, and
+    /// those of them compared at a finer d.
+    coarse: usize,
+    refined: usize,
+    /// Faces whose slack stays at least half their area at every d tried,
+    /// or whose finer mesh routes: listed, not compared.
+    undecided: Vec<String>,
 }
 
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
@@ -333,16 +349,32 @@ fn vertex_gaps(g: &Graph, edge: Node, s: f64) -> Option<[(Node, f64); 2]> {
     Some([gap(1)?, gap(2)?])
 }
 
+/// The edges of `face`'s bounds.
+fn face_edges(g: &Graph, face: Node) -> Vec<Node> {
+    let Ok(a) = g.args(face) else {
+        return Vec::new();
+    };
+    refs(a.get(1))
+        .into_iter()
+        .filter_map(|b| at(g.args(b).ok()?.get(1)))
+        .flat_map(|lp| g.args(lp).map(|a| refs(a.get(1))).unwrap_or_default())
+        .filter_map(|oe| at(g.args(oe).ok()?.get(3)))
+        .collect()
+}
+
 /// A face's area as compared with OCCT's (module docs).
+#[derive(Clone, Copy, Debug)]
 struct Measured {
     /// The mesh area, plus on a plane the exact chord-to-curve areas.
     area: f64,
-    /// The relative slack: 1e-6, plus 1 − cos a on a cylinder or cone, and
-    /// `(1 + κ·B)²/cos a − 1` on a sphere or torus (module docs).
+    /// The relative slack: [`rel_at`] at the face's d.
     rel: f64,
-    /// How far the exact area can be from `area`: B-spline chords, and
-    /// vertices off their curves.
+    /// How far the exact area can be from `area`: `d·chords` for the chords
+    /// of curved edges (B-splines on a plane), and `gaps` for vertices off
+    /// their curves.
     bound: f64,
+    chords: f64,
+    gaps: f64,
     /// The face's outward normal, with its shell's orientation unknown.
     normal: [f64; 3],
     /// The largest distance of a vertex from one of its curves.
@@ -360,9 +392,9 @@ fn measure(
     s: f64,
     tol: Tolerance,
 ) -> Option<Measured> {
-    let (d, a) = (tol.linear(), tol.angular());
+    let d = tol.linear();
     let n = m.normal(0);
-    let (mut exact, mut bound) = (0., 0.);
+    let (mut exact, mut gaps_bound, mut chords) = (0., 0., 0.);
     // How far each vertex is from any of its curves: moving it onto them
     // moves every edge it ends.
     let mut gaps: HashMap<Node, f64> = HashMap::new();
@@ -387,7 +419,7 @@ fn measure(
             let length: f64 = pts.windows(2).map(|w| norm(sub(w[1], w[0]))).sum();
             let [(v1, _), (v2, _)] = vertex_gaps(g, edge, s)?;
             let gap = gaps[&v1].max(gaps[&v2]);
-            bound += gap * (length + 2. * gap);
+            gaps_bound += gap * (length + 2. * gap);
             let curve = conic(g, edge, s);
             let mut basis = at(g.args(edge).ok()?.get(3))?;
             while g.is_a(basis, "SURFACE_CURVE") || g.is_a(basis, "SEAM_CURVE") {
@@ -398,7 +430,7 @@ fn measure(
                 match curve {
                     _ if k != Kind::Plane => {
                         if !g.is_a(basis, "LINE") {
-                            bound += d * norm(sub(v, u));
+                            chords += norm(sub(v, u));
                         }
                     }
                     Some(Conic {
@@ -420,33 +452,58 @@ fn measure(
                         exact += sign * if left { seg } else { -seg };
                     }
                     None if g.is_a(basis, "LINE") => {}
-                    None => bound += d * norm(sub(v, u)),
+                    None => chords += norm(sub(v, u)),
                 }
             }
         }
     }
-    let rel = match k {
-        Kind::Plane => 1e-6,
-        Kind::Analytic => 1e-6 + (1. - a.cos()),
-        Kind::Doubly => {
-            let kb = curvature_bound(g, face, s, d)?;
-            1e-6 + (1. + kb).powi(2) / a.cos() - 1.
-        }
-    };
     Some(Measured {
         area: area(m) + exact,
-        rel,
-        bound,
+        rel: rel_at(g, face, k, s, tol),
+        bound: d * chords + gaps_bound,
+        chords,
+        gaps: gaps_bound,
         normal: n,
         gap: gaps.values().fold(0., |a, &b| f64::max(a, b)),
     })
 }
 
+/// The relative slack of a face of kind `k` at `tol` (module docs): 1e-6,
+/// plus 1 − cos a on a cylinder or cone, and `(1 + κ·B)²/cos a − 1` on a
+/// sphere or torus while κ·B < 1, infinite past it.
+fn rel_at(g: &Graph, face: Node, k: Kind, s: f64, tol: Tolerance) -> f64 {
+    let a = tol.angular();
+    match k {
+        Kind::Plane => 1e-6,
+        Kind::Analytic => 1e-6 + (1. - a.cos()),
+        Kind::Doubly => match curvature_bound(g, face, s, tol.linear()) {
+            Some(kb) if kb < 1. => 1e-6 + (1. + kb).powi(2) / a.cos() - 1.,
+            _ => f64::INFINITY,
+        },
+    }
+}
+
 impl Measured {
-    /// Whether OCCT's `occt` area is this one's within its relative slack
-    /// plus the bound.
+    /// The whole slack against an area `x`.
+    fn slack(&self, x: f64) -> f64 {
+        self.rel * x + self.bound
+    }
+
+    /// Whether the slack against `x` is under half of it, so that a mesh of
+    /// no area, half the area or twice it can't fit.
+    fn decides(&self, x: f64) -> bool {
+        self.slack(x) < 0.5 * x
+    }
+
+    /// Whether OCCT's `occt` area is this one's within the slack, which
+    /// must decide.
     fn fits(&self, occt: f64) -> bool {
-        (self.area - occt).abs() <= self.rel * occt + self.bound
+        self.decides(occt) && (self.area - occt).abs() <= self.slack(occt)
+    }
+
+    /// The same measure with the mesh area `area`.
+    fn with(&self, area: f64) -> Self {
+        Self { area, ..*self }
     }
 
     /// Counts a match: exact when its bound is under a tenth of the gate's
@@ -454,6 +511,13 @@ impl Measured {
     /// always within its bound, the worst relative difference recorded; so
     /// is a sphere's or torus'.
     fn tally(&self, occt: f64, all: &mut Tally) {
+        assert!(
+            [0., occt / 2., 2. * occt]
+                .iter()
+                .all(|&a| !self.with(a).fits(occt)),
+            "a compared face that couldn't fail: area {occt}, slack {}",
+            self.slack(occt)
+        );
         if self.rel > 1e-6 {
             all.bounded += 1;
             all.worst = all.worst.max((self.area - occt).abs() / occt);
@@ -524,22 +588,44 @@ struct Rust<'a> {
 }
 
 impl Rust<'_> {
-    fn measure(&self, f: Node, k: Kind, here: &str, all: &mut Tally) -> Option<Measured> {
-        all.floored += usize::from(self.ctx.floored);
-        let mesh = match k {
-            Kind::Plane => plane::mesh(self.g, f, &self.polylines, self.ctx, false),
+    /// `f`'s mesh at `tol` from `polylines`, or the reason it routes.
+    fn mesh_at(
+        &self,
+        f: Node,
+        k: Kind,
+        polylines: &Polylines,
+        tol: Tolerance,
+    ) -> Result<FaceMesh, String> {
+        match k {
+            Kind::Plane => plane::mesh(self.g, f, polylines, self.ctx, false),
             Kind::Analytic | Kind::Doubly => {
-                analytic::mesh(self.g, f, &self.polylines, self.ctx, self.tol, false)
+                analytic::mesh(self.g, f, polylines, self.ctx, tol, false)
             }
-        };
-        let mesh = match mesh {
+        }
+        .map_err(|r| r.to_string())
+    }
+
+    /// `f`'s [`Measured`] area, against the reference area `x` (OCCT's when
+    /// the join holds, else the mesh's own): at the file's d, else at a
+    /// finer d where the slack decides (module docs); `None` when it routes
+    /// or isn't compared, each counted in `all`.
+    fn measure(
+        &self,
+        f: Node,
+        k: Kind,
+        x: Option<f64>,
+        here: &str,
+        all: &mut Tally,
+    ) -> Option<Measured> {
+        all.floored += usize::from(self.ctx.floored);
+        let mesh = match self.mesh_at(f, k, &self.polylines, self.tol) {
             Ok(m) => m,
             Err(r) => {
                 // `STEPV_SHOW_ROUTE` names a reason whose faces are listed.
-                if std::env::var("STEPV_SHOW_ROUTE").is_ok_and(|s| s == r.to_string()) {
+                if std::env::var("STEPV_SHOW_ROUTE").is_ok_and(|s| s == r) {
                     eprintln!("{here} face #{}: {r}", self.g.id(f).0);
                 }
-                *all.routed.entry(r.to_string()).or_default() += 1;
+                *all.routed.entry(r).or_default() += 1;
                 return None;
             }
         };
@@ -556,14 +642,59 @@ impl Rust<'_> {
             all.inconsistent += 1;
             return None;
         }
-        // The slack holds while κ·B < 1 (module docs): a face past it is
-        // listed, never passed.
-        if k == Kind::Doubly
-            && curvature_bound(self.g, f, s, self.tol.linear()).is_none_or(|kb| kb >= 1.)
-        {
-            all.beyond.push(format!("{here} face #{id}"));
+        let x = x.unwrap_or(m.area);
+        if m.decides(x) {
+            return Some(m);
+        }
+        all.coarse += 1;
+        // The largest d/2ⁿ whose slack, predicted from the face's radius (its
+        // κ·B), area and curved edges' length, is under 0.4 of `x`; on a
+        // sphere or torus above the uncertainty, where Rust meshes (it
+        // routes a d no larger).
+        let (d, a) = (self.tol.linear(), self.tol.angular());
+        let predicted =
+            |t: Tolerance| rel_at(self.g, f, k, s, t) * x + t.linear() * m.chords + m.gaps;
+        let floor = if k == Kind::Doubly {
+            self.ctx.uncertainty
+        } else {
+            0.
+        };
+        let finer = (1..=24)
+            .filter_map(|n| Tolerance::from_mm(d / f64::from(1u32 << n), a))
+            .take_while(|t| t.linear() > floor)
+            .find(|&t| predicted(t) < 0.4 * x);
+        let undecided = |why: String| format!("{here} face #{id}: {why}");
+        let Some(t) = finer else {
+            all.undecided.push(undecided(format!(
+                "slack {:.3} of its area at d = {d}, its vertex gaps {:.3}, no d down to {floor} \
+                 predicted under 0.4",
+                m.slack(x) / x,
+                m.gaps / x
+            )));
+            return None;
+        };
+        let polylines = Polylines::build(self.g, face_edges(self.g, f), s, t);
+        let m = match self.mesh_at(f, k, &polylines, t) {
+            Ok(mesh) => measure(self.g, f, k, &mesh, &polylines, s, t),
+            Err(r) => {
+                all.undecided
+                    .push(undecided(format!("routed at d = {}: {r}", t.linear())));
+                return None;
+            }
+        };
+        let Some(m) = m else {
+            all.failing.push(undecided("boundary unread".into()));
+            return None;
+        };
+        if !m.decides(x) {
+            all.undecided.push(undecided(format!(
+                "slack {:.3} of its area at d = {}",
+                m.slack(x) / x,
+                t.linear()
+            )));
             return None;
         }
+        all.refined += 1;
         Some(m)
     }
 
@@ -593,7 +724,7 @@ impl Rust<'_> {
         let mut mine: Vec<(Node, Measured)> = faces
             .iter()
             .filter(|&&f| kind(self.g, f) == Some(k))
-            .filter_map(|&f| Some((f, self.measure(f, k, here, all)?)))
+            .filter_map(|&f| Some((f, self.measure(f, k, None, here, all)?)))
             .collect();
         mine.sort_by(|a, b| a.1.bound.total_cmp(&b.1.bound));
         for (f, m) in mine {
@@ -697,7 +828,7 @@ fn check(input: &Path, all: &mut [Tally; 3]) -> Result<(), String> {
                     continue;
                 };
                 let all = &mut all[k as usize];
-                let Some(m) = rust.measure(f, k, &here, all) else {
+                let Some(m) = rust.measure(f, k, Some(of.area), &here, all) else {
                     continue;
                 };
                 let id = g.id(f).0;
@@ -743,16 +874,19 @@ fn run(files: &[PathBuf]) -> [Tally; 3] {
         }
     }
     let t = &all[0];
+    let within: usize = all.iter().map(|t| t.exact + t.bounded).sum();
     eprintln!(
         "mesh faces: {} files, {} products ({} with external geometry skipped), {} faces; {} \
-         matched by value in {} unjoined parts; {} files not compared",
+         matched by value in {} unjoined parts; {} files not compared; {within} faces compared \
+         and within their bound, {:.1}% of the faces",
         files.len(),
         t.products,
         t.external,
         t.faces,
         all.iter().map(|t| t.by_value).sum::<usize>(),
         t.unjoined,
-        t.not_compared.len()
+        t.not_compared.len(),
+        100. * within as f64 / t.faces.max(1) as f64
     );
     for (name, t) in ["planar", "cylinder and cone", "sphere and torus"]
         .iter()
@@ -762,7 +896,8 @@ fn run(files: &[PathBuf]) -> [Tally; 3] {
             "mesh faces, {name}: {} matched exactly, {} within their bound (worst {:.2e} \
              relative); {} routed {:?}; {} with a vertex off its curve beyond the uncertainty, \
              not compared (#207); {} under a floored uncertainty (uncertainty:floored, #210); \
-             {} with κ·B ≥ 1, not compared {:?}; {} failing; {} normals opposite to OCCT's",
+             {} with a slack of half their area or more at the file's d, {} of them compared at \
+             a finer d, {} not compared {:?}; {} failing; {} normals opposite to OCCT's",
             t.exact,
             t.bounded,
             t.worst,
@@ -770,8 +905,10 @@ fn run(files: &[PathBuf]) -> [Tally; 3] {
             t.routed,
             t.inconsistent,
             t.floored,
-            t.beyond.len(),
-            t.beyond,
+            t.coarse,
+            t.refined,
+            t.undecided.len(),
+            t.undecided,
             t.failing.len(),
             t.opposite,
         );
@@ -908,6 +1045,85 @@ fn corpus_faces_match_occts_areas() {
         assert!(all[1].bounded > 0, "no cylinder or cone compared");
         assert!(all[2].bounded > 0, "no sphere or torus compared");
     }
+}
+
+#[test]
+fn a_mesh_of_no_half_or_twice_the_area_never_fits() {
+    // Whatever slack a face has, at its widest the golden's sphere at κ·B
+    // just under 1, a mesh of no area, half the area or twice it doesn't
+    // fit: a counted face can always fail.
+    let occt = 7.;
+    let widest = 4. / 20f64.to_radians().cos() - 1.;
+    for rel in [1e-6, 1. - 20f64.to_radians().cos(), 0.25, 0.5, 1., widest] {
+        for bound in [0., 0.1, 0.25, 0.49, 0.5, 1., 3.].map(|b| b * occt) {
+            let m = Measured {
+                area: occt,
+                rel,
+                bound,
+                chords: 0.,
+                gaps: bound,
+                normal: [0., 0., 1.],
+                gap: 0.,
+            };
+            for a in [0., occt / 2., 2. * occt] {
+                assert!(
+                    !m.with(a).fits(occt),
+                    "{a} fits at rel {rel}, bound {bound}"
+                );
+            }
+        }
+    }
+}
+
+/// HEAD_BACK.stp's face #314 (CAx-IF s1-c5-214, in occt-import-js): a lune
+/// of a sphere of radius 60 mm between two meridian B-splines through both
+/// poles. Its exact area, 10,788.757 mm², is R² times its loop's solid
+/// angle, computed apart from Rust and OCCT: the loop's circles and
+/// B-splines evaluated from the file (de Boor), 32,000 points an edge, the
+/// solid angle summed by Van Oosterom and Strackee's formula from a point
+/// inside; 2,000 and 8,000 points give 10,788.7569 and 10,788.7567. Its
+/// B-splines lie up to 2.4e-4 mm off the sphere, so the face is defined to
+/// about 0.1 mm². OCCT gives 34,438.8 mm², the rest of the sphere
+/// (PR #222). Rust's mesh at d = 0.01 mm (the file's uncertainty is
+/// 0.005 mm) and a = 0.5° must fit it within a slack under 0.1% of it,
+/// which Rust's area at the file's d, 10,775.3 mm², would not.
+#[test]
+fn head_back_s_lune_has_its_exact_area() {
+    const EXACT: f64 = 10_788.757;
+    let test = "head_back_s_lune_has_its_exact_area";
+    let Some(files) = corpus_files(test) else {
+        return;
+    };
+    let Some(file) = files
+        .iter()
+        .find(|f| f.file_name().is_some_and(|n| n == "HEAD_BACK.stp"))
+    else {
+        eprintln!("{test}: SKIPPED, STEPV_CORPUS has no HEAD_BACK.stp");
+        return;
+    };
+    let g = Graph::open(file).unwrap();
+    let s = graph::structure(&g).unwrap();
+    let me = s
+        .products
+        .iter()
+        .find(|p| !p.bodies.is_empty())
+        .expect("a product with a body");
+    let face = g.node(graph::StepId(314)).expect("face #314");
+    assert!(g.is_a(face, "ADVANCED_FACE"));
+    let mm = me.mm_per_unit;
+    let tol = Tolerance::from_mm(0.01, 0.5f64.to_radians()).unwrap();
+    let polylines = Polylines::build(&g, face_edges(&g, face), mm, tol);
+    let ctx = Context::of(&g, me.bodies[0]);
+    let mesh = analytic::mesh(&g, face, &polylines, ctx, tol, false).expect("#314 meshes");
+    let m = measure(&g, face, Kind::Doubly, &mesh, &polylines, mm, tol).unwrap();
+    eprintln!(
+        "{test}: area {} mm², exact {EXACT}, slack {}",
+        m.area,
+        m.slack(EXACT)
+    );
+    assert!(m.slack(EXACT) < 1e-3 * EXACT, "slack {}", m.slack(EXACT));
+    assert!(!m.with(10_775.3).fits(EXACT));
+    assert!(m.fits(EXACT), "area {}, exact {EXACT}", m.area);
 }
 
 /// Peak resident memory of this process, in bytes.

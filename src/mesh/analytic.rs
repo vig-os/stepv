@@ -64,8 +64,12 @@
 //! walked +u is +v, left of one walked +v is −u), measured where it crosses
 //! A's own k, not at B, whose k differs: on a slanted loop, by more than a
 //! thin band is wide. As an independent check, a torus face so cut open
-//! must cover less than (u, v)'s whole 4π², which one a turn too large
-//! covers more than (`loop:seam-unresolved`). One loop that wraps once in u, alone: the seam
+//! must cover (u, v)'s whole 4π² at most once, which one a turn too large
+//! covers more than (`loop:seam-unresolved`). The whole torus cut along one
+//! ring that both its bounds use covers exactly 4π², and so meshes: the
+//! check allows rounding (1e-9 relative) above 4π², and a domain a turn
+//! too large exceeds it by the face's own area, which no face of positive
+//! width within the uncertainty matches. One loop that wraps once in u, alone: the seam
 //! runs to the pole on the face's side, a `VERTEX_LOOP`'s (on a sphere it
 //! must be that pole, else `loop:pole`), or the cone's apex, or the
 //! sphere's pole. Its interior points lie on the surface at the grid step.
@@ -226,6 +230,14 @@ fn to_triangle(q: [f64; 3], [a, b, c]: [[f64; 3]; 3]) -> f64 {
 
 /// Relative allowance for rounding in the deflection check.
 const ROUNDING: f64 = 1e-9;
+
+#[cfg(test)]
+thread_local! {
+    /// Set, a face that passes the up-front count routes `test: counted`
+    /// right after it: the tests' way to check the count near the cap
+    /// without triangulating a million points.
+    static COUNT_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// The most rounds of centroid refinement (module docs).
 const ROUNDS: usize = 16;
@@ -459,6 +471,14 @@ impl Surface {
     /// torus the (u, v) one, a triangle within B spanning at most
     /// `2·acos(1 − B/(r − m))` in u and `4·acos(1 − B/m)` in v, half their
     /// product at most.
+    ///
+    /// On a sphere it is not strictly a lower bound: a flat triangle's area
+    /// is less than that of the piece of sphere it stands for, by a factor
+    /// `1 + O(ρ²/R²)`, up to about 4.8 at ρ = R, so the count can be over by
+    /// that factor. That is harmless: a face routes only at more than twice
+    /// what is left of the cap (the seams and poles take little of it), some
+    /// 2·10⁶ points, which on a sphere of area at most 4πR² needs `ρ/R`
+    /// under 0.002, where the factor is under `1 + 10⁻⁵`.
     fn least_points(&self, loops: &[Vec<Vertex>], tol: Tolerance) -> f64 {
         let b = self.chord_bound(tol.linear());
         // Σ ∮ u·w(v) dv, by Simpson's rule per segment: ∫∫ w(v) du dv over
@@ -776,6 +796,17 @@ fn area(lp: &[Vertex]) -> f64 {
         / 2.
 }
 
+/// An independent check of a torus domain `lp` cut open: it covers the
+/// whole of (u, v), 4π², at most once, within rounding; a domain a turn too
+/// large covers more (module docs).
+fn at_most_once(lp: &[Vertex]) -> Result<(), Route> {
+    if area(lp).abs() <= TAU * TAU * (1. + ROUNDING) {
+        Ok(())
+    } else {
+        Err(route("loop:seam-unresolved"))
+    }
+}
+
 /// Whether `q` lies inside the polygon `lp` in (u, v), by the even-odd
 /// rule (a point on it may count either way).
 fn encloses(lp: &[Vertex], [u, v]: [f64; 2]) -> bool {
@@ -1040,11 +1071,8 @@ fn mesh_uv(
             lp.extend(second.iter().map(|&v| shift(v, on, false)));
             lp.push(shift(b, [0.; 2], true));
             lp.extend(cut.iter().rev());
-            // An independent check: on a torus a face covers less than the
-            // whole of (u, v), 4π², and a domain a turn too large covers
-            // more (module docs).
-            if periodic_v && area(&lp).abs() >= TAU * TAU {
-                return Err(route("loop:seam-unresolved"));
+            if periodic_v {
+                at_most_once(&lp)?;
             }
             Some((lp, cut.len()))
         }
@@ -1124,6 +1152,10 @@ fn mesh_uv(
     let held = loops.iter().map(Vec::len).sum::<usize>() as f64;
     if s.least_points(&loops, tol) - held > 2. * budget as f64 {
         return Err(route("too many points"));
+    }
+    #[cfg(test)]
+    if COUNT_ONLY.with(std::cell::Cell::get) {
+        return Err(route("test: counted"));
     }
     for lp in &mut loops {
         for q in lp.iter_mut() {

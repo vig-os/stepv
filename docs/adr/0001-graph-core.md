@@ -681,21 +681,40 @@ pub fn query(g: &Graph, s: &Structure, b: &Bounds, filter: &str, limit: Limit)
   "Faces in scope" below. The golden's slack on them is `A·((1 + κ·B)²/cos a − 1) + d·L` plus the
   vertex gaps (κ the largest curvature): a flat element within B of the surface and within a of its
   normal covers between `(1 − κ·B)²` and `(1 + κ·B)²/cos a` of the surface's area. It holds while
-  κ·B < 1; a face past that is listed and not compared (`tests/mesh_faces.rs`).
-  - **nist-pmi and occt-import-js (round 2's code, macOS; the Kernel job's counts):** 716 sphere and
-    torus faces: 597 within their bound (worst 6.93e-2 relative); 64 meshed but not compared, their
-    κ·B ≥ 1 (spheres and tori of a few mm at the files' d); 54 routed (`rs-fail:degenerate triangle`
-    33, #227; `loop:self-touching` 9, `loop:degenerate` 7, `curve:off-surface` 3, `rs-fail:cdt-touching`
-    1, an edge 1); 1 failing: `HEAD_BACK.stp` #314, a quarter lune of a 60 mm sphere through both poles
-    (10,775 mm²), which OCCT reads as the rest of its sphere (34,439 mm²). The same file's inner sphere
-    is two such lunes in both, and OCCT's outer faces would cover more than the sphere: an OCCT misread,
-    left failing for the owner's decision. Planar (2,545 exact, 243 bounded, 6 routed) and cylinder
-    and cone faces (4,765 within, 49 routed) are M3a's counts unchanged. 8,215 of the 9,009 faces
-    compared mesh in Rust (91.2%; 83.8% before M3b).
+  κ·B < 1, and assumes the triangle's normal within a of the surface's everywhere, where the mesher
+  checks it at the vertices. Every compared face can fail (round 3): a face counts only if its whole
+  slack, relative part and bound together, is under half its area, so a mesh of no, half or twice
+  the area fails, for planes, cylinders and cones too. A face past that at the file's d (a small
+  radius, a narrow face along curved edges) is meshed again at the largest d/2ⁿ that its radius,
+  area and edges predict brings the slack under 0.4 of it, above the uncertainty on a sphere or
+  torus, and compared there; one for which no such d exists, or whose finer mesh routes or still
+  misses the half, is listed by name with its reason (`tests/mesh_faces.rs`).
+  - **nist-pmi and occt-import-js (round 3's code; macOS, the Kernel job's counts; Ubuntu where it
+    differs: UBUNTU_NUMBERS):** of 716 sphere and torus faces, 615 within their bound (worst 2.40e-2
+    relative), 539 of them at a finer d; 54 routed (`rs-fail:degenerate triangle` 33, #227;
+    `loop:self-touching` 9, `loop:degenerate` 7, `curve:off-surface` 3, `rs-fail:cdt-touching` 1, an
+    edge 1); 46 not compared: 34 whose slack stays at least 0.4 of their area at every d above their
+    file's uncertainty (κ·B ≥ 1 for 16; all but four in `nist_ftc_07_asme1_ap242-e2.stp`, whose
+    uncertainty is 0.127 mm), and 12 whose finer mesh routes `rs-fail:deflection`; 1 failing:
+    `HEAD_BACK.stp` #314, below. Of 4,814 cylinder and cone faces, 4,764 within (664 at a finer d),
+    49 routed as in M3a, 1 not compared (its finer mesh routes `rs-fail:cdt-touching`); of the
+    planar faces, 2,545 exact and 243 within (2 at a finer d), 6 routed. Round 2's "597 within"
+    included faces whose slack, at κ·B up to 1, was at least their whole area (the review's census:
+    about 93 in the corpus), which no mesh could fail; 585 sphere and torus faces, and 665 cylinder
+    and cone faces, have a slack of at least half their area at their file's d. 8,167 of the 9,009 faces are compared and within their bound (90.7%), none of the
+    not-compared or failing ones among them.
+  - **`HEAD_BACK.stp` #314:** a lune of a 60 mm sphere between two meridian B-splines through both
+    poles. Its exact area, 10,788.757 mm², is R² times its loop's solid angle, computed from the
+    file apart from Rust and OCCT (the curves evaluated exactly, the solid angle summed by Van
+    Oosterom and Strackee's formula; converged to 1e-3 mm²); Rust's mesh at d = 0.01 mm gives
+    10,788.716, and `head_back_s_lune_has_its_exact_area` pins it within 0.1%. OCCT gives 34,438.8
+    mm², the rest of the sphere. The golden leaves it failing until the owner decides whether it
+    may carry an exception for this one face.
   - **Round 2 (review of round 1):** on a torus, B's side is measured where the other loop crosses A's
     own k: at B, a sample whose k differs, a slanted thin band's offset exceeded its width, and the
     face meshed as the whole torus (54 of 480 modelled placements); the cut domain's (u, v) area under
-    4π² now checks it independently. Grid points keep half a step from the boundary, since a point
+    4π² now checks it independently (round 3: at most 4π² within rounding, so the whole torus cut
+    along one ring that both bounds use meshes at every placement). Grid points keep half a step from the boundary, since a point
     nearer a chord than the chord strays from its (u, v) image folds; a triangle no higher than the
     uncertainty is never a fold. A face whose mesh certainly needs more points than the cap routes
     before its triangulation, counted from its area (a sphere band at 1e-6 mm took 21 s of

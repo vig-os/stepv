@@ -923,7 +923,7 @@ fn an_octant_against_the_sphere_s_sense() {
     octant(false);
 }
 
-/// The hemisphere x < 0 as one loop: up the meridian u = π/2 and down
+/// The hemisphere x > 0 as one loop: up the meridian u = π/2 and down
 /// u = −π/2, through both poles inside its one edge, a degree-1 B-spline;
 /// its points at the poles when `at_poles`, else every point a third of a
 /// step off them, so its segments there pass the axis.
@@ -956,13 +956,157 @@ fn a_loop_through_both_poles_at_its_points_meshes() {
         "{}",
         mesh_area(&m)
     );
-    // One hemisphere: every vertex on one side of the plane x = 0.
-    let side = |s: f64| m.x.iter().all(|&x| s * x >= -1e-12);
-    assert!(side(1.) || side(-1.));
+    // The hemisphere x > 0: walked up at y > 0 and down at y < 0, the loop
+    // turns counter-clockwise seen from +x, outside.
+    assert!(m.x.iter().all(|&x| x >= -1e-12));
+    assert!(m.x.iter().any(|&x| x > 0.5));
 }
 
 #[test]
 fn a_loop_through_a_pole_between_its_points_routes() {
     let (f, face) = through_poles(false);
     routes(&f, face, "loop:through pole");
+}
+
+#[test]
+fn a_torus_domain_covering_more_than_once_routes() {
+    // The check itself (module docs): a band, the whole of (u, v) once (and
+    // in rounding), either way round, pass; a turn too large by a thin
+    // band's width, by a hair or by a whole turn routes.
+    let at = |u: f64, v: f64| Vertex {
+        ep: None,
+        p: [0.; 3],
+        uv: [u, v],
+        pole: false,
+        cut: false,
+    };
+    let rect = |h: f64, ccw: bool| {
+        let mut lp = vec![at(0., 0.), at(TAU, 0.), at(TAU, h), at(0., h)];
+        if !ccw {
+            lp.reverse();
+        }
+        lp
+    };
+    for ccw in [true, false] {
+        for h in [0.3, TAU, TAU * (1. + 1e-12), TAU * (1. - 1e-12)] {
+            assert!(at_most_once(&rect(h, ccw)).is_ok(), "{h}");
+        }
+        for h in [TAU + 0.03, TAU + 1e-6, 2. * TAU] {
+            assert_eq!(
+                at_most_once(&rect(h, ccw)).unwrap_err(),
+                reason("loop:seam-unresolved"),
+                "{h}"
+            );
+        }
+    }
+}
+
+/// The whole torus `s` cut along its parallel at `v0`, the one edge both
+/// its bounds use, from its vertex at `u0`.
+fn cut_along_a_ring(s: Rev, u0: f64, v0: f64, same_sense: bool) -> (F, u32) {
+    let mut f = F::default();
+    let o = [0., 0., s.m * v0.sin()];
+    let c = f.circle(
+        o,
+        [0., 0., 1.],
+        [u0.cos(), u0.sin(), 0.],
+        s.big + s.m * v0.cos(),
+    );
+    let p = f.vertex(s.at(u0, v0));
+    let e = f.edge(p, p, c);
+    let (a, b) = (f.bound(&[(e, true)]), f.bound(&[(e, false)]));
+    let surf = s.surface(&mut f);
+    let face = f.face(&[a, b], surf, same_sense);
+    (f, face)
+}
+
+#[test]
+fn a_whole_torus_cut_along_one_ring_meshes_at_every_placement() {
+    // Its domain covers (u, v)'s 4π² exactly, so rounding alone would
+    // decide a check at 4π²: it meshes, the whole torus, at every ring,
+    // start and sense (module docs).
+    let tol = Tolerance::from_mm(0.02, 0.3).unwrap();
+    let whole = TORUS.area(TAU, [0., TAU]);
+    for same_sense in [true, false] {
+        for i in 0..12 {
+            let v0 = -PI + TAU * (f64::from(i) + 0.25) / 12.;
+            for j in 0..6 {
+                let u0 = TAU * f64::from(j) / 6. + 0.1;
+                let (f, face) = cut_along_a_ring(TORUS, u0, v0, same_sense);
+                let (_, _, m) = run_with(&f, face, tol, false);
+                let m = m.unwrap_or_else(|e| panic!("v0 {v0}, u0 {u0}, {same_sense}: {e:?}"));
+                let length = 2. * TORUS.length(TAU, v0);
+                let slack = whole
+                    * ((1. + chord_bound(1., tol.linear())).powi(2) / tol.angular().cos() - 1.)
+                    + tol.linear() * length;
+                assert!(
+                    (mesh_area(&m) - whole).abs() <= slack,
+                    "v0 {v0}, u0 {u0}, {same_sense}: area {} of {whole}",
+                    mesh_area(&m)
+                );
+                // Outward as the face's sense says, at every vertex.
+                let sign = if same_sense { 1. } else { -1. };
+                for k in 0..m.x.len() {
+                    let (q, n) = ([m.x[k], m.y[k], m.z[k]], [m.nx[k], m.ny[k], m.nz[k]]);
+                    let out = (TORUS.exact().normal)(q);
+                    assert!(sign * dot(n, out) > 0.99, "v0 {v0}, u0 {u0}, {same_sense}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_count_holds_near_the_cap() {
+    // Bands of a sphere (radius 20) and a torus (radii 300 and 100) at the
+    // d where the count, written here apart from the mesher's (module
+    // docs), is 1.7 and 2.3 times MAX_STEINER: the first passes it and
+    // stops (`test: counted`), the second routes, both before any point is
+    // triangulated. A count twice too high routes the first, half as high
+    // passes the second.
+    let cap = MAX_STEINER as f64;
+    for s in [Rev { big: 0., m: 20. }, Rev { big: 300., m: 100. }] {
+        let need = |d: f64| {
+            let rb = if s.big == 0. {
+                s.m
+            } else {
+                s.m.min(s.big - s.m)
+            };
+            let b = chord_bound(rb, d);
+            let triangles = if s.big == 0. {
+                s.area(TAU, [0., 0.5]) / (0.75 * 3f64.sqrt() * (2. * s.m * b - b * b))
+            } else {
+                let span = |r: f64| 2. * (1. - b / r).acos();
+                TAU * 0.5 / (span(s.big - s.m) * 2. * span(s.m) / 2.)
+            };
+            triangles / 2. - 1.
+        };
+        for (times, why) in [(1.7, "test: counted"), (2.3, "too many points")] {
+            let (mut lo, mut hi) = (1e-9f64, 1f64);
+            for _ in 0..200 {
+                let mid = (lo * hi).sqrt();
+                if need(mid) > times * cap {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let mut f = F::default();
+            let face = band(&mut f, s, [0., 0.5], &[], true);
+            let fine = Tolerance::from_mm(hi, 0.3).unwrap();
+            let g = f.graph();
+            let p = Polylines::build(&g, g.of_type("EDGE_CURVE"), 1., fine);
+            crate::mesh::face::INSERTED.with(|n| n.set(0));
+            COUNT_ONLY.with(|c| c.set(true));
+            let m = mesh(&g, node(&g, face), &p, CTX, fine, false);
+            COUNT_ONLY.with(|c| c.set(false));
+            assert_eq!(m.unwrap_err(), reason(why), "{} at d {hi}", s.big);
+            assert_eq!(
+                crate::mesh::face::INSERTED.with(std::cell::Cell::get),
+                0,
+                "{} at d {hi}",
+                s.big
+            );
+        }
+    }
 }
